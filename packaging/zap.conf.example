@@ -1,0 +1,31 @@
+# ~/.config/zap/zap.conf — configuration for zap (zap-next)
+# All build overrides are scoped strictly to zap's makepkg runs; /etc/makepkg.conf is never modified.
+
+[options]
+# Skip zstd -9 compression on ephemeral local AUR package installs (PKGEXT='.pkg.tar')
+FastPkgExt = true
+
+# Compile in RAM-backed /tmp/zap-build when free /tmp >= TmpfsMinFreeMiB and free RAM >= RamMinAvailMiB
+UseTmpfs = true
+TmpfsMinFreeMiB = 3072
+RamMinAvailMiB = 4096
+
+# Packages forced onto disk build cache instead of tmpfs (chromium/electron/llvm/linux are built-in)
+DiskBuildPackages =
+
+# Optional build accelerators (opt-in for maximum PKGBUILD compatibility)
+UseCcache = false
+UseSccache = false
+UseMold = false
+
+# Check -git / VCS packages during -Syu / -Sua
+Devel = true
+
+# Automatically update zap-managed AppImages during `zap` / `zap -Syu`
+AppImageUpgrade = true
+
+# Stale-while-revalidate background refresh interval for ~/.cache/zap/aur.idx (seconds)
+CacheTtlSeconds = 3600
+
+# Privilege escalation helper (sudo or doas)
+SudoBin = sudo

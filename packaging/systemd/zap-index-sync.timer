@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly background sync for zap mmap AUR metadata index
+
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

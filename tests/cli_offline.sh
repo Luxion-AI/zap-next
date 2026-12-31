@@ -1,0 +1,99 @@
+#!/bin/sh
+set -eu
+
+ZAP="${1:-./zig-out/bin/zap}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+mkdir -p "$TMP/home/.local/bin" "$TMP/bin" "$TMP/cache" "$TMP/config" "$TMP/data"
+cat > "$TMP/bin/sudo" <<'EOF'
+#!/bin/sh
+echo "FAKE_SUDO:$*"
+exec "$@"
+EOF
+chmod +x "$TMP/bin/sudo"
+
+cat > "$TMP/bin/pacman" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-Qdtq" ]; then
+    exit 1
+fi
+echo "FAKE_PACMAN:$*"
+exit 0
+EOF
+chmod +x "$TMP/bin/pacman"
+
+export HOME="$TMP/home"
+export XDG_CACHE_HOME="$TMP/cache"
+export XDG_CONFIG_HOME="$TMP/config"
+export XDG_DATA_HOME="$TMP/data"
+export PATH="$TMP/bin:$HOME/.local/bin:$PATH"
+export NO_COLOR=1
+
+# 1. --help and --version
+"$ZAP" --help | grep -q "usage: zap"
+"$ZAP" --version | grep -q "zap "
+
+# 2. Invalid flag rejected cleanly
+if "$ZAP" --definitely-unknown-flag 2>/dev/null; then
+    echo "FAIL: expected nonzero exit for unknown flag" >&2
+    exit 1
+fi
+
+# 3. pacman passthrough (-Rns)
+OUT="$("$ZAP" -Rns demo-pkg)"
+echo "$OUT" | grep -q "FAKE_PACMAN:-Rns demo-pkg"
+
+# 4. repo/pkg install target routed cleanly to pacman
+OUT2="$("$ZAP" -S extra/ripgrep)"
+echo "$OUT2" | grep -q "FAKE_PACMAN:-S extra/ripgrep"
+
+# 5. yay -Yc / --clean orphan cleanup with 0 orphans
+"$ZAP" -Yc 2>&1 | grep -q "No orphaned packages to remove"
+
+# 6. -Sc --aur cleans temp cache cleanly
+"$ZAP" -Sc --aur 2>&1 | grep -q "Cleaned temporary zap build cache"
+
+# 7. AppImage doctor & empty list
+"$ZAP" app doctor | grep -q "FUSE2 / FUSE3"
+"$ZAP" app list | grep -q "No zap-managed AppImages installed."
+
+# 8. End-to-end AppImage lifecycle (local install -> list -> info -> remove) inside isolated $TMP
+cat > "$TMP/DemoApp.AppImage" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--appimage-extract" ]; then
+    mkdir -p squashfs-root
+    cat > squashfs-root/demo.desktop <<'DESK'
+[Desktop Entry]
+Type=Application
+Name=Demo Safe App
+Exec=demo
+Icon=demo
+Categories=Utility;
+DESK
+    printf '\x89PNG\r\n\x1a\n' > squashfs-root/.DirIcon
+    exit 0
+fi
+echo "DEMO_RUNNING"
+EOF
+chmod +x "$TMP/DemoApp.AppImage"
+
+"$ZAP" app install "$TMP/DemoApp.AppImage" 2>/dev/null
+"$ZAP" app list | grep -q "demoapp"
+"$ZAP" app info demoapp | grep -q "Demo Safe App"
+test -L "$HOME/.local/bin/demoapp"
+test -f "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
+grep -q "X-Zap-Managed=true" "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
+"$HOME/.local/bin/demoapp" | grep -q "DEMO_RUNNING"
+"$ZAP" app remove demoapp 2>/dev/null
+test ! -e "$HOME/.local/bin/demoapp"
+test ! -e "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
+"$ZAP" app list | grep -q "No zap-managed AppImages installed."
+
+# 9. Path traversal rejection on -G
+if "$ZAP" -G "../etc/passwd" 2>/dev/null; then
+    echo "FAIL: expected invalid package name rejection" >&2
+    exit 1
+fi
+
+echo "PASS: all offline CLI & AppImage lifecycle checks succeeded"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install AppImage with zap
+Comment=Integrate AppImage into ~/.local/bin and desktop launcher via zap-next
+Exec=sh -c 'if command -v alacritty >/dev/null 2>&1; then exec alacritty -T "zap · Install AppImage" -e sh -c "zap app install \"\$1\"; printf \"\nPress Enter to close...\"; read -r _" -- "$1"; else exec zap app install "$1"; fi' -- %f
+Icon=system-software-install
+Terminal=false
+NoDisplay=true
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;
+Categories=System;PackageManager;

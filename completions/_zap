@@ -1,0 +1,73 @@
+#compdef zap
+
+_zap() {
+    local -a ops app_subs flags
+    ops=(
+        'app:Manage user-local AppImages'
+        '-S:Install packages from official repos, AUR, or AppImage'
+        '-Ss:Multi-word search across repos, AUR & AppImageHub'
+        '-Si:Show package info'
+        '-Sp:Print dependency plan'
+        '-Syu:Upgrade official repos, AUR, and AppImages'
+        '-Syua:Upgrade official repos, AUR, and AppImages'
+        '-Sua:Upgrade AUR packages only'
+        '-Qu:List pending official and AUR updates'
+        '-Qua:List pending AUR updates'
+        '-Qur:List pending official repo updates'
+        '-Yc:Remove orphaned dependencies'
+        '-Sc:Clean package & temporary zap caches'
+        '-Scc:Clean all caches'
+        '-G:Download AUR PKGBUILD snapshot'
+        '-Gp:Print AUR PKGBUILD'
+        '-Rns:Remove package with dependencies and configs'
+        '-Qm:List foreign packages'
+    )
+    app_subs=(
+        'search:Search AppImageHub catalog'
+        'install:Install AppImage from file, URL, gh:owner/repo, or Hub'
+        'list:List managed AppImages'
+        'info:Inspect managed AppImage'
+        'update:Update managed AppImages'
+        'remove:Remove managed AppImage'
+        'sync:Refresh AppImageHub catalog'
+        'doctor:Verify FUSE2/3, PATH & unsquashfs'
+    )
+    flags=(
+        '--help[Show help]'
+        '--version[Show version]'
+        '(-a --aur)'{-a,--aur}'[Restrict to AUR]'
+        '--repo[Restrict to official repositories]'
+        '--appimage[Restrict to AppImages]'
+        '--devel[Check -git/-vcs packages]'
+        '--nodevel[Skip -git/-vcs checks]'
+        '--refresh-index[Force conditional sync of mmap AUR index]'
+        '--no-tmpfs[Disable RAM-guarded /tmp/zap-build]'
+        '--no-fast-pkg[Keep default PKGEXT compression]'
+        '--ccache[Enable ccache]'
+        '--sccache[Enable sccache]'
+        '--mold[Enable mold linker]'
+        '--needed[Skip up-to-date targets]'
+        '--noconfirm[Skip standard pacman prompts]'
+        '--clean[Remove orphaned dependencies]'
+        '--timings[Show internal phase timings]'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe 'zap operation' ops
+        _arguments $flags
+        return
+    fi
+
+    if [[ "${words[2]}" == "app" || "${words[2]}" == "appimage" ]]; then
+        if (( CURRENT == 3 )); then
+            _describe 'app subcommand' app_subs
+        else
+            _files
+        fi
+        return
+    fi
+
+    _arguments $flags '*:package:_default'
+}
+
+_zap "$@"

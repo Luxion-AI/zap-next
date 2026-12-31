@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh zap mmap AUR metadata index in background
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/zap --bg-refresh-index
+Nice=15
+IOSchedulingClass=idle
