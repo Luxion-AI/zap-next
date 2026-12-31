@@ -33,10 +33,19 @@ pub fn isSafePkgbase(name: []const u8) bool {
     return true;
 }
 
-/// Read /proc/meminfo MemAvailable in MiB. Returns null if unreadable.
+/// Read /proc/meminfo MemAvailable in MiB (streams because procfs reports st_size == 0).
 pub fn memAvailableMiB(io: Io, allocator: Allocator) ?u64 {
-    const data = Dir.cwd().readFileAlloc(io, "/proc/meminfo", allocator, .limited(64 * 1024)) catch return null;
-    defer allocator.free(data);
+    _ = allocator;
+    var file = Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return null;
+    defer file.close(io);
+    var buf: [8192]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = file.readStreaming(io, &.{buf[total..]}) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    const data = buf[0..total];
     var lines = mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
         if (!mem.startsWith(u8, line, "MemAvailable:")) continue;
@@ -154,4 +163,10 @@ test "shouldUseTmpfs enforces RAM, /tmp free space, and blacklist guards" {
     try testing.expect(!shouldUseTmpfs(&cfg, "electron32-bin", 10000, 12000));
     cfg.use_tmpfs = false;
     try testing.expect(!shouldUseTmpfs(&cfg, "yay", 10000, 12000));
+}
+
+test "memAvailableMiB reads procfs /proc/meminfo despite st_size == 0" {
+    const testing = std.testing;
+    const avail = memAvailableMiB(testing.io, testing.allocator) orelse return error.SkipZigTest;
+    try testing.expect(avail > 64);
 }

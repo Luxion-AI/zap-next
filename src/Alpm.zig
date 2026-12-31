@@ -273,6 +273,85 @@ fn containsIgnoreCase(haystack: []const u8, needle_lower: []const u8) bool {
     return false;
 }
 
+/// Installed package footprint summary read directly from libalpm (zero subprocess).
+pub const PkgSize = struct {
+    name: []const u8,
+    version: []const u8,
+    bytes: u64,
+};
+
+pub const LocalStats = struct {
+    total: usize = 0,
+    explicit: usize = 0,
+    deps: usize = 0,
+    foreign: usize = 0,
+    total_bytes: u64 = 0,
+    top_largest: []PkgSize = &.{},
+
+    pub fn deinit(self: *LocalStats, allocator: Allocator) void {
+        for (self.top_largest) |p| {
+            allocator.free(p.name);
+            allocator.free(p.version);
+        }
+        if (self.top_largest.len > 0) allocator.free(self.top_largest);
+        self.* = undefined;
+    }
+};
+
+pub fn collectStats(self: *Alpm, allocator: Allocator, top_n: usize) Allocator.Error!LocalStats {
+    var stats: LocalStats = .{};
+    var sizes: std.ArrayList(PkgSize) = .empty;
+    defer {
+        for (sizes.items) |p| {
+            allocator.free(p.name);
+            allocator.free(p.version);
+        }
+        sizes.deinit(allocator);
+    }
+
+    var node = alpm.alpm_db_get_pkgcache(self.local_db);
+    while (node != null) : (node = node.*.next) {
+        const pkg: *alpm.alpm_pkg_t = @ptrCast(node.*.data.?);
+        const name = std.mem.span(alpm.alpm_pkg_get_name(pkg));
+        const version = std.mem.span(alpm.alpm_pkg_get_version(pkg));
+        const raw_size = alpm.alpm_pkg_get_isize(pkg);
+        const bytes: u64 = if (raw_size > 0) @intCast(raw_size) else 0;
+
+        stats.total += 1;
+        stats.total_bytes +|= bytes;
+        if (alpm.alpm_pkg_get_reason(pkg) == alpm.ALPM_PKG_REASON_EXPLICIT) {
+            stats.explicit += 1;
+        } else {
+            stats.deps += 1;
+        }
+        if (!try self.isInSyncDbs(name)) stats.foreign += 1;
+
+        try sizes.append(allocator, .{
+            .name = try allocator.dupe(u8, name),
+            .version = try allocator.dupe(u8, version),
+            .bytes = bytes,
+        });
+    }
+
+    std.mem.sort(PkgSize, sizes.items, {}, struct {
+        fn desc(_: void, a: PkgSize, b: PkgSize) bool {
+            return a.bytes > b.bytes;
+        }
+    }.desc);
+
+    const take = @min(top_n, sizes.items.len);
+    const top = try allocator.alloc(PkgSize, take);
+    for (0..take) |i| {
+        top[i] = .{
+            .name = try allocator.dupe(u8, sizes.items[i].name),
+            .version = try allocator.dupe(u8, sizes.items[i].version),
+            .bytes = sizes.items[i].bytes,
+        };
+    }
+    stats.top_largest = top;
+    return stats;
+}
+
 /// Return the stored install reason, or null if this exact name is not installed.
 pub fn installedReason(self: *Alpm, name: []const u8) InstalledReasonError!?InstallReason {
     const name_z = try self.allocator.dupeSentinel(u8, name, 0);

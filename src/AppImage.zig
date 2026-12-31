@@ -327,26 +327,91 @@ pub fn install(
 }
 
 pub fn list(allocator: Allocator, io: Io, cfg: *const Config, stdout: *Io.Writer) !void {
+    const ui = @import("ui.zig");
+    return listFormatted(allocator, io, cfg, false, false, ui.Palette.init(false), stdout);
+}
+
+pub fn listFormatted(
+    allocator: Allocator,
+    io: Io,
+    cfg: *const Config,
+    quiet: bool,
+    as_json: bool,
+    pal: @import("ui.zig").Palette,
+    stdout: *Io.Writer,
+) !void {
+    const ui = @import("ui.zig");
     var reg = try Registry.load(allocator, io, cfg.data_dir);
     defer reg.deinit();
-    if (reg.entries.items.len == 0) {
-        try stdout.writeAll("No zap-managed AppImages installed.\n");
+    if (as_json) {
+        try std.json.Stringify.value(reg.entries.items, .{ .whitespace = .indent_2 }, stdout);
+        try stdout.writeByte('\n');
         return;
     }
+    if (reg.entries.items.len == 0) {
+        if (!quiet) try stdout.writeAll("No zap-managed AppImages installed.\n");
+        return;
+    }
+    if (quiet) {
+        for (reg.entries.items) |e| {
+            try stdout.print("{s}\n", .{e.id});
+        }
+        return;
+    }
+
+    var total_bytes: u64 = 0;
+    try stdout.print("  {s}{s:<22} {s:<14} {s:<9} {s:<10} {s}{s}\n", .{
+        pal.bold, "ID", "VERSION", "SOURCE", "SIZE", "UPD-INFO", pal.reset,
+    });
+    try stdout.print("  {s}──────────────────────────────────────────────────────────────────{s}\n", .{ pal.dim, pal.reset });
     for (reg.entries.items) |e| {
-        const mb = @as(f64, @floatFromInt(e.size_bytes)) / (1024.0 * 1024.0);
-        try stdout.print("{s}appimage/{s}{s}{s} {s}{s}{s} ({d:.1} MiB, {t})\n", .{
-            color.bold_foreground_magenta,
-            color.reset,
-            color.bold,
-            e.id,
-            color.bold_foreground_green,
-            e.version,
-            color.reset,
-            mb,
-            e.source,
+        total_bytes +|= e.size_bytes;
+        var sz_buf: [32]u8 = undefined;
+        const sz_str = ui.formatBytes(&sz_buf, e.size_bytes);
+        const upd_tag = if (e.update_info.len > 0) "embedded" else if (e.source == .github or e.source == .hub) "github" else if (e.source == .url) "http" else "local";
+        try stdout.print("  {s}{s:<22}{s} {s}{s:<14}{s} {s:<9} {s:<10} {s}\n", .{
+            pal.magenta,        e.id,      pal.reset,
+            pal.green,          e.version, pal.reset,
+            @tagName(e.source), sz_str,    upd_tag,
         });
     }
+    var tot_buf: [32]u8 = undefined;
+    try stdout.print("  {s}Total:{s} {d} AppImage(s) · {s}\n", .{
+        pal.bold,
+        pal.reset,
+        reg.entries.items.len,
+        ui.formatBytes(&tot_buf, total_bytes),
+    });
+}
+
+pub fn run(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const Config,
+    id: []const u8,
+    extra_args: []const []const u8,
+) !u8 {
+    var reg = try Registry.load(allocator, io, cfg.data_dir);
+    defer reg.deinit();
+    const e = reg.find(id) orelse return error.AppImageNotFound;
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, e.file_path);
+    try argv.appendSlice(allocator, extra_args);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = environ_map,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    return switch (term) {
+        .exited => |code| code,
+        else => 1,
+    };
 }
 
 pub fn info(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, stdout: *Io.Writer) !void {
@@ -515,4 +580,15 @@ pub fn doctor(allocator: Allocator, io: Io, environ_map: *const std.process.Envi
     try stdout.print("unsquashfs   : {s}\n", .{
         if (unsquashfs_ok) "ok (zero-exec metadata extract)" else "missing (fallback: --appimage-extract)",
     });
+
+    // Audit managed AppImages for missing files or broken symlinks.
+    var reg = Registry.load(allocator, io, cfg.data_dir) catch return;
+    defer reg.deinit();
+    var broken: usize = 0;
+    for (reg.entries.items) |e| {
+        const file_ok = if (Dir.accessAbsolute(io, e.file_path, .{})) |_| true else |_| false;
+        const link_ok = e.symlink_path.len == 0 or (if (Dir.accessAbsolute(io, e.symlink_path, .{})) |_| true else |_| false);
+        if (!file_ok or !link_ok) broken += 1;
+    }
+    try stdout.print("managed apps : {d} ({d} broken)\n", .{ reg.entries.items.len, broken });
 }

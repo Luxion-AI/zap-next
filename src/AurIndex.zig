@@ -114,6 +114,23 @@ pub const SearchHit = struct {
     score: u32,
 };
 
+pub const SortMode = enum {
+    relevance,
+    votes,
+    pop,
+    name,
+    recent,
+
+    pub fn parse(raw: []const u8) ?SortMode {
+        if (std.ascii.eqlIgnoreCase(raw, "relevance") or std.ascii.eqlIgnoreCase(raw, "rel")) return .relevance;
+        if (std.ascii.eqlIgnoreCase(raw, "votes") or std.ascii.eqlIgnoreCase(raw, "vote")) return .votes;
+        if (std.ascii.eqlIgnoreCase(raw, "pop") or std.ascii.eqlIgnoreCase(raw, "popularity")) return .pop;
+        if (std.ascii.eqlIgnoreCase(raw, "name") or std.ascii.eqlIgnoreCase(raw, "alpha")) return .name;
+        if (std.ascii.eqlIgnoreCase(raw, "recent") or std.ascii.eqlIgnoreCase(raw, "updated") or std.ascii.eqlIgnoreCase(raw, "date")) return .recent;
+        return null;
+    }
+};
+
 pub const SyncStatus = enum {
     fresh,
     not_modified,
@@ -250,6 +267,16 @@ pub fn searchTokens(
     tokens: []const []const u8,
     limit: usize,
 ) Allocator.Error![]SearchHit {
+    return self.searchTokensSorted(allocator, tokens, limit, .relevance);
+}
+
+pub fn searchTokensSorted(
+    self: *const AurIndex,
+    allocator: Allocator,
+    tokens: []const []const u8,
+    limit: usize,
+    sort_mode: SortMode,
+) Allocator.Error![]SearchHit {
     if (tokens.len == 0) return try allocator.alloc(SearchHit, 0);
 
     var lowered = try allocator.alloc([]u8, tokens.len);
@@ -300,18 +327,49 @@ pub fn searchTokens(
         });
     }
 
-    std.mem.sort(SearchHit, hits.items, {}, struct {
-        fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
-            if (a.score != b.score) return a.score > b.score;
-            if (a.pkg.rec.popularity != b.pkg.rec.popularity) {
-                return a.pkg.rec.popularity > b.pkg.rec.popularity;
+    switch (sort_mode) {
+        .relevance => std.mem.sort(SearchHit, hits.items, {}, struct {
+            fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.pkg.rec.popularity != b.pkg.rec.popularity) {
+                    return a.pkg.rec.popularity > b.pkg.rec.popularity;
+                }
+                if (a.pkg.rec.num_votes != b.pkg.rec.num_votes) {
+                    return a.pkg.rec.num_votes > b.pkg.rec.num_votes;
+                }
+                return mem.lessThan(u8, a.pkg.name(), b.pkg.name());
             }
-            if (a.pkg.rec.num_votes != b.pkg.rec.num_votes) {
-                return a.pkg.rec.num_votes > b.pkg.rec.num_votes;
+        }.lessThan),
+        .votes => std.mem.sort(SearchHit, hits.items, {}, struct {
+            fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                if (a.pkg.rec.num_votes != b.pkg.rec.num_votes) {
+                    return a.pkg.rec.num_votes > b.pkg.rec.num_votes;
+                }
+                return mem.lessThan(u8, a.pkg.name(), b.pkg.name());
             }
-            return mem.lessThan(u8, a.pkg.name(), b.pkg.name());
-        }
-    }.lessThan);
+        }.lessThan),
+        .pop => std.mem.sort(SearchHit, hits.items, {}, struct {
+            fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                if (a.pkg.rec.popularity != b.pkg.rec.popularity) {
+                    return a.pkg.rec.popularity > b.pkg.rec.popularity;
+                }
+                return mem.lessThan(u8, a.pkg.name(), b.pkg.name());
+            }
+        }.lessThan),
+        .name => std.mem.sort(SearchHit, hits.items, {}, struct {
+            fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                return mem.lessThan(u8, a.pkg.name(), b.pkg.name());
+            }
+        }.lessThan),
+        .recent => std.mem.sort(SearchHit, hits.items, {}, struct {
+            fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                if (a.pkg.rec.last_modified != b.pkg.rec.last_modified) {
+                    return a.pkg.rec.last_modified > b.pkg.rec.last_modified;
+                }
+                return mem.lessThan(u8, a.pkg.name(), b.pkg.name());
+            }
+        }.lessThan),
+    }
 
     if (limit > 0 and hits.items.len > limit) {
         hits.shrinkRetainingCapacity(limit);

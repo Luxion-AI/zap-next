@@ -19,4 +19,5 @@ test {
     _ = @import("color.zig");
     _ = @import("http.zig");
     _ = @import("review_text.zig");
+    _ = @import("ui.zig");
 }

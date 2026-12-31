@@ -31,8 +31,13 @@ export PATH="$TMP/bin:$HOME/.local/bin:$PATH"
 export NO_COLOR=1
 
 # 1. --help and --version
-"$ZAP" --help | grep -q "usage: zap"
-"$ZAP" --version | grep -q "zap "
+"$ZAP" --help | grep -q "All-in-One Arch Linux Package Manager"
+"$ZAP" --version | grep -q "zap 0.2.0"
+
+# 1b. v0.2.0 doctor, stats & config run cleanly
+"$ZAP" doctor | grep -q "zap Doctor"
+"$ZAP" config | grep -q "Effective Configuration"
+"$ZAP" stats --json | grep -q '"installed":'
 
 # 2. Invalid flag rejected cleanly
 if "$ZAP" --definitely-unknown-flag 2>/dev/null; then
@@ -80,6 +85,8 @@ chmod +x "$TMP/DemoApp.AppImage"
 
 "$ZAP" app install "$TMP/DemoApp.AppImage" 2>/dev/null
 "$ZAP" app list | grep -q "demoapp"
+"$ZAP" app list --json | grep -q '"id": "demoapp"'
+"$ZAP" app run demoapp | grep -q "DEMO_RUNNING"
 "$ZAP" app info demoapp | grep -q "Demo Safe App"
 test -L "$HOME/.local/bin/demoapp"
 test -f "$XDG_DATA_HOME/applications/zap-demoapp.desktop"

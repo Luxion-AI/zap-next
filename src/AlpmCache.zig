@@ -106,6 +106,9 @@ pub const LocalView = struct {
     pub fn isForeign(self: LocalView) bool {
         return (self.rec.flags & flag_foreign) != 0;
     }
+    pub fn isExplicit(self: LocalView) bool {
+        return (self.rec.flags & flag_explicit) != 0;
+    }
 };
 
 mapping: []align(std.heap.page_size_min) const u8,

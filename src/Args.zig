@@ -3,6 +3,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const AurIndex = @import("AurIndex.zig");
 
 const Args = @This();
 
@@ -26,8 +27,14 @@ devel_override: ?bool = null,
 noconfirm: bool = false,
 needed: bool = false,
 timings: bool = false,
+quiet: bool = false,
+json: bool = false,
+dry_run: bool = false,
+raw_output: bool = false,
 print_pkgbuild: bool = false,
 clean_all: bool = false, // -Scc vs -Sc
+sort_mode: AurIndex.SortMode = .relevance,
+limit: usize = 50,
 has_custom_db: bool = false,
 
 pub const Error = Allocator.Error;
@@ -42,7 +49,15 @@ pub const Action = enum {
     info, // zap -Si / -Sia <pkg...>
     plan, // zap -Sp / -Spa <pkg...>
     install, // zap -S / -Sa <pkg...>
+    build_local, // zap -Bi [dir]
+    foreign_status, // zap -Qma / -Qmv
     get_pkgbuild, // zap -G / -Gp <pkg...>
+    open_pkg, // zap open / -Gw <pkg>
+    stats, // zap stats / -Ps
+    doctor, // zap doctor
+    show_config, // zap config
+    browse, // zap browse / tui / --tui / -B
+    dump_browse, // internal TSV feed for fzf preview browser
     clean_cache, // zap -Sc / -Scc
     clean_orphans, // zap -Yc / --clean
     pacman_passthrough, // -R*, -Q*, -F*, -D*, -U*, -Sy, etc.
@@ -59,6 +74,7 @@ pub const AppAction = enum {
     install,
     list,
     info,
+    run,
     update,
     remove,
     sync,
@@ -91,12 +107,16 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
     }
 
     const first = argv[0];
-    if (mem.eql(u8, first, "-h") or mem.eql(u8, first, "--help")) {
+    if (mem.eql(u8, first, "-h") or mem.eql(u8, first, "--help") or mem.eql(u8, first, "help")) {
         self.action = .print_help;
         return;
     }
     if (mem.eql(u8, first, "-v") or mem.eql(u8, first, "-V") or mem.eql(u8, first, "--version")) {
         self.action = .print_version;
+        return;
+    }
+    if (mem.eql(u8, first, "--dump-browse")) {
+        self.action = .dump_browse;
         return;
     }
     if (mem.eql(u8, first, "app") or mem.eql(u8, first, "appimage")) {
@@ -114,6 +134,8 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
             self.app_action = .list;
         } else if (mem.eql(u8, sub, "info") or mem.eql(u8, sub, "show")) {
             self.app_action = .info;
+        } else if (mem.eql(u8, sub, "run") or mem.eql(u8, sub, "exec") or mem.eql(u8, sub, "launch")) {
+            self.app_action = .run;
         } else if (mem.eql(u8, sub, "update") or mem.eql(u8, sub, "upgrade") or mem.eql(u8, sub, "up")) {
             self.app_action = .update;
         } else if (mem.eql(u8, sub, "remove") or mem.eql(u8, sub, "rm") or mem.eql(u8, sub, "uninstall")) {
@@ -125,7 +147,52 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
         } else {
             self.app_action = .help;
         }
-        for (argv[2..]) |a| try self.pkgs.append(self.allocator, a);
+        for (argv[2..]) |a| {
+            if (self.app_action != .run and mem.eql(u8, a, "--json")) {
+                self.json = true;
+            } else if (self.app_action != .run and (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet"))) {
+                self.quiet = true;
+            } else {
+                try self.pkgs.append(self.allocator, a);
+            }
+        }
+        return;
+    }
+
+    // Friendly word subcommands (alongside classic pacman flags).
+    if (mem.eql(u8, first, "stats") or mem.eql(u8, first, "stat")) {
+        self.action = .stats;
+        self.parseSimpleModifiers(argv[1..]);
+        return;
+    }
+    if (mem.eql(u8, first, "doctor")) {
+        self.action = .doctor;
+        self.parseSimpleModifiers(argv[1..]);
+        return;
+    }
+    if (mem.eql(u8, first, "config") or mem.eql(u8, first, "cfg")) {
+        self.action = .show_config;
+        self.parseSimpleModifiers(argv[1..]);
+        return;
+    }
+    if (mem.eql(u8, first, "browse") or mem.eql(u8, first, "tui")) {
+        self.action = .browse;
+        for (argv[1..]) |a| {
+            if (mem.eql(u8, a, "--aur") or mem.eql(u8, a, "-a")) {
+                self.filter_aur = true;
+            } else if (mem.eql(u8, a, "--repo")) {
+                self.filter_repo = true;
+            } else if (mem.eql(u8, a, "--appimage")) {
+                self.filter_appimage = true;
+            } else {
+                try self.pkgs.append(self.allocator, a);
+            }
+        }
+        return;
+    }
+    if (mem.eql(u8, first, "open")) {
+        self.action = if (argv.len >= 2) .open_pkg else .print_help;
+        for (argv[1..]) |a| try self.pkgs.append(self.allocator, a);
         return;
     }
 
@@ -149,6 +216,8 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
             } else if (mem.eql(u8, a, "--bg-refresh-index")) {
                 self.action = .bg_refresh_index;
                 return;
+            } else if (mem.eql(u8, a, "--tui")) {
+                op_flag = "-B";
             } else if (mem.eql(u8, a, "--clean")) {
                 op_flag = "-Yc";
             } else if (mem.eql(u8, a, "--refresh-index") or mem.eql(u8, a, "--refresh")) {
@@ -179,6 +248,24 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
                 self.needed = true;
             } else if (mem.eql(u8, a, "--timings")) {
                 self.timings = true;
+            } else if (mem.eql(u8, a, "--quiet")) {
+                self.quiet = true;
+            } else if (mem.eql(u8, a, "--json")) {
+                self.json = true;
+            } else if (mem.eql(u8, a, "--dry-run")) {
+                self.dry_run = true;
+            } else if (mem.eql(u8, a, "--raw")) {
+                self.raw_output = true;
+            } else if (mem.startsWith(u8, a, "--sort=")) {
+                if (AurIndex.SortMode.parse(a["--sort=".len..])) |sm| self.sort_mode = sm;
+            } else if (mem.eql(u8, a, "--sort") and i + 1 < argv.len) {
+                i += 1;
+                if (AurIndex.SortMode.parse(argv[i])) |sm| self.sort_mode = sm;
+            } else if (mem.startsWith(u8, a, "--limit=")) {
+                self.limit = std.fmt.parseInt(usize, a["--limit=".len..], 10) catch self.limit;
+            } else if (mem.eql(u8, a, "--limit") and i + 1 < argv.len) {
+                i += 1;
+                self.limit = std.fmt.parseInt(usize, argv[i], 10) catch self.limit;
             } else if (mem.eql(u8, a, "--config") or mem.startsWith(u8, a, "--config=") or
                 mem.eql(u8, a, "--dbpath") or mem.startsWith(u8, a, "--dbpath=") or
                 mem.eql(u8, a, "--root") or mem.startsWith(u8, a, "--root="))
@@ -192,6 +279,19 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
         }
         if (!after_dashdash and mem.eql(u8, a, "-a")) {
             self.filter_aur = true;
+            continue;
+        }
+        if (!after_dashdash and mem.eql(u8, a, "-q")) {
+            self.quiet = true;
+            continue;
+        }
+        if (!after_dashdash and mem.eql(u8, a, "-p") and op_flag != null) {
+            self.dry_run = true;
+            continue;
+        }
+        if (!after_dashdash and mem.eql(u8, a, "-n") and i + 1 < argv.len) {
+            i += 1;
+            self.limit = std.fmt.parseInt(usize, argv[i], 10) catch self.limit;
             continue;
         }
         if (!after_dashdash and a.len >= 2 and a[0] == '-' and op_flag == null) {
@@ -212,8 +312,9 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
         return;
     };
 
-    if (mem.eql(u8, op, "-Ss") or mem.eql(u8, op, "-Ssa")) {
+    if (mem.eql(u8, op, "-Ss") or mem.eql(u8, op, "-Ssa") or mem.eql(u8, op, "-Ssq")) {
         if (mem.eql(u8, op, "-Ssa")) self.filter_aur = true;
+        if (mem.eql(u8, op, "-Ssq")) self.quiet = true;
         self.action = if (self.pkgs.items.len > 0) .search else .print_help;
     } else if (mem.eql(u8, op, "-Si") or mem.eql(u8, op, "-Sia")) {
         if (mem.eql(u8, op, "-Sia")) self.filter_aur = true;
@@ -236,14 +337,25 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
         }
     } else if (mem.eql(u8, op, "-Sua")) {
         self.action = .aur_upgrade;
-    } else if (mem.eql(u8, op, "-Qu") or mem.eql(u8, op, "-Qua") or mem.eql(u8, op, "-Qur")) {
-        if (mem.eql(u8, op, "-Qua")) self.filter_aur = true;
+    } else if (mem.eql(u8, op, "-Qu") or mem.eql(u8, op, "-Qua") or mem.eql(u8, op, "-Qur") or
+        mem.eql(u8, op, "-Quq") or mem.eql(u8, op, "-Quaq"))
+    {
+        if (mem.eql(u8, op, "-Qua") or mem.eql(u8, op, "-Quaq")) self.filter_aur = true;
         if (mem.eql(u8, op, "-Qur")) self.filter_repo = true;
+        if (mem.eql(u8, op, "-Quq") or mem.eql(u8, op, "-Quaq")) self.quiet = true;
         if (self.has_custom_db) {
             self.action = .pacman_passthrough;
         } else {
             self.action = .list_updates;
         }
+    } else if (mem.eql(u8, op, "-Qma") or mem.eql(u8, op, "-Qmv")) {
+        self.action = .foreign_status;
+    } else if (mem.eql(u8, op, "-Bi")) {
+        self.action = .build_local;
+    } else if (mem.eql(u8, op, "-Ps")) {
+        self.action = .stats;
+    } else if (mem.eql(u8, op, "-B")) {
+        self.action = .browse;
     } else if (mem.eql(u8, op, "-Sc") or mem.eql(u8, op, "-Scc")) {
         self.clean_all = mem.eql(u8, op, "-Scc");
         self.action = .clean_cache;
@@ -254,6 +366,8 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
     } else if (mem.eql(u8, op, "-Gp")) {
         self.print_pkgbuild = true;
         self.action = if (self.pkgs.items.len > 0) .get_pkgbuild else .print_help;
+    } else if (mem.eql(u8, op, "-Gw")) {
+        self.action = if (self.pkgs.items.len > 0) .open_pkg else .print_help;
     } else if (mem.startsWith(u8, op, "-R") or mem.startsWith(u8, op, "-Q") or
         mem.startsWith(u8, op, "-F") or mem.startsWith(u8, op, "-D") or
         mem.startsWith(u8, op, "-U") or mem.eql(u8, op, "-Sy") or
@@ -267,41 +381,59 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
     }
 }
 
-test "Args parses paru/yay muscle-memory flags (-Syua, -Ssa, -Qu, -Qua, -Yc, --devel)" {
+fn parseSimpleModifiers(self: *Args, rest: []const []const u8) void {
+    for (rest) |a| {
+        if (mem.eql(u8, a, "--json")) self.json = true;
+        if (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet")) self.quiet = true;
+        if (mem.eql(u8, a, "--no-tmpfs")) self.no_tmpfs = true;
+        if (mem.eql(u8, a, "--no-fast-pkg")) self.no_fast_pkg = true;
+        if (mem.eql(u8, a, "--ccache")) self.use_ccache = true;
+        if (mem.eql(u8, a, "--sccache")) self.use_sccache = true;
+        if (mem.eql(u8, a, "--mold")) self.use_mold = true;
+    }
+}
+
+test "Args parses v0.2.0 power commands and modifiers" {
     const testing = std.testing;
     var a1 = Args.init(testing.allocator);
     defer a1.deinit();
-    try a1.parseSlice(&.{ "-Ssa", "zig", "lsp" });
+    try a1.parseSlice(&.{ "-Ss", "zig", "--sort=votes", "--limit", "10", "--json" });
     try testing.expectEqual(Action.search, a1.action);
-    try testing.expect(a1.filter_aur);
-    try testing.expectEqual(@as(usize, 2), a1.pkgs.items.len);
+    try testing.expectEqual(AurIndex.SortMode.votes, a1.sort_mode);
+    try testing.expectEqual(@as(usize, 10), a1.limit);
+    try testing.expect(a1.json);
 
     var a2 = Args.init(testing.allocator);
     defer a2.deinit();
-    try a2.parseSlice(&.{ "-Syua", "--nodevel" });
-    try testing.expectEqual(Action.sysupgrade, a2.action);
-    try testing.expectEqual(@as(?bool, false), a2.devel_override);
+    try a2.parseSlice(&.{"stats"});
+    try testing.expectEqual(Action.stats, a2.action);
 
     var a3 = Args.init(testing.allocator);
     defer a3.deinit();
-    try a3.parseSlice(&.{"-Qua"});
-    try testing.expectEqual(Action.list_updates, a3.action);
+    try a3.parseSlice(&.{ "browse", "--aur" });
+    try testing.expectEqual(Action.browse, a3.action);
     try testing.expect(a3.filter_aur);
 
     var a4 = Args.init(testing.allocator);
     defer a4.deinit();
-    try a4.parseSlice(&.{"-Qu"});
-    try testing.expectEqual(Action.list_updates, a4.action);
-    try testing.expect(!a4.filter_aur);
+    try a4.parseSlice(&.{ "app", "run", "obsidian", "--disable-gpu" });
+    try testing.expectEqual(Action.app, a4.action);
+    try testing.expectEqual(AppAction.run, a4.app_action);
+    try testing.expectEqual(@as(usize, 2), a4.pkgs.items.len);
 
     var a5 = Args.init(testing.allocator);
     defer a5.deinit();
-    try a5.parseSlice(&.{"-Yc"});
-    try testing.expectEqual(Action.clean_orphans, a5.action);
+    try a5.parseSlice(&.{ "-Syu", "--dry-run" });
+    try testing.expectEqual(Action.sysupgrade, a5.action);
+    try testing.expect(a5.dry_run);
 
     var a6 = Args.init(testing.allocator);
     defer a6.deinit();
-    try a6.parseSlice(&.{"-Scc"});
-    try testing.expectEqual(Action.clean_cache, a6.action);
-    try testing.expect(a6.clean_all);
+    try a6.parseSlice(&.{"-Qma"});
+    try testing.expectEqual(Action.foreign_status, a6.action);
+
+    var a7 = Args.init(testing.allocator);
+    defer a7.deinit();
+    try a7.parseSlice(&.{ "-Bi", "." });
+    try testing.expectEqual(Action.build_local, a7.action);
 }

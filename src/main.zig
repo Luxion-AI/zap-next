@@ -18,7 +18,8 @@ const Snapshot = @import("Pacman/Snapshot.zig");
 const Request = @import("Request.zig");
 const aur = @import("aur.zig");
 const http = @import("http.zig");
-const color = @import("color.zig");
+const ui = @import("ui.zig");
+const commands = @import("commands.zig");
 
 const build_version = @import("build_options").version;
 
@@ -46,7 +47,7 @@ pub const TargetSpec = struct {
     }
 };
 
-/// Parse paru/yay-style interactive selection strings: `1 3 5`, ranges `2-4`, exclusions `^3`.
+/// Parse paru/yay-style interactive selection strings: `1 3 5`, ranges `2-4`, exclusions `^3`, or `a`/`all`.
 pub fn parseSelection(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -62,6 +63,16 @@ pub fn parseSelection(
 
     var it = mem.tokenizeAny(u8, input, " \t,");
     while (it.next()) |raw_tok| {
+        if (std.ascii.eqlIgnoreCase(raw_tok, "a") or std.ascii.eqlIgnoreCase(raw_tok, "all")) {
+            var n: usize = 1;
+            while (n <= max_index) : (n += 1) {
+                if (!included[n]) {
+                    included[n] = true;
+                    try order.append(allocator, n);
+                }
+            }
+            continue;
+        }
         const exclude = raw_tok.len > 1 and raw_tok[0] == '^';
         const tok = if (exclude) raw_tok[1..] else raw_tok;
         if (mem.indexOfScalar(u8, tok, '-')) |dash| {
@@ -129,31 +140,6 @@ fn useColor(environ_map: *const std.process.Environ.Map) bool {
     return c.isatty(std.posix.STDOUT_FILENO) != 0;
 }
 
-const Palette = struct {
-    bold: []const u8,
-    green: []const u8,
-    blue: []const u8,
-    magenta: []const u8,
-    cyan: []const u8,
-    yellow: []const u8,
-    reset: []const u8,
-
-    fn init(enabled: bool) Palette {
-        if (!enabled) {
-            return .{ .bold = "", .green = "", .blue = "", .magenta = "", .cyan = "", .yellow = "", .reset = "" };
-        }
-        return .{
-            .bold = color.bold,
-            .green = color.bold_foreground_green,
-            .blue = color.bold_foreground_blue,
-            .magenta = color.bold_foreground_magenta,
-            .cyan = color.bold_foreground_cyan,
-            .yellow = color.bold_foreground_yellow,
-            .reset = color.reset,
-        };
-    }
-};
-
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const allocator = init.arena.allocator();
@@ -170,11 +156,11 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
     const stderr = &stderr_writer.interface;
 
-    const pal = Palette.init(useColor(init.environ_map));
+    const pal = ui.Palette.init(useColor(init.environ_map));
 
     var exit_code: u8 = 0;
     switch (args.action) {
-        .print_help => try stdout.writeAll(help_text),
+        .print_help => try commands.printHelp(stdout, pal, build_version),
         .print_version => try stdout.print("zap {s} (Zig all-in-one: pacman + AUR + AppImage)\n", .{build_version}),
         .invalid_flags => {
             try stderr.writeAll("zap: unrecognized option. Try `zap --help`.\n");
@@ -185,6 +171,123 @@ pub fn main(init: std.process.Init) !u8 {
             defer cfg.deinit(allocator);
             runBgRefreshIndex(allocator, io, &cfg);
             return 0;
+        },
+        .dump_browse => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch return 1;
+            defer cfg.deinit(allocator);
+            var idx = ensureAurIndex(allocator, io, init.environ_map, &cfg, false, false, stderr) catch return 1;
+            defer idx.deinit();
+            commands.runDumpBrowse(allocator, io, &cfg, &idx, &args, stdout) catch return 1;
+        },
+        .browse => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            const picks = commands.runBrowse(allocator, io, init.environ_map, &args, stderr) catch {
+                try stderr.flush();
+                return 1;
+            };
+            if (picks.len > 0) {
+                var install_args = args;
+                install_args.pkgs = .empty;
+                for (picks) |p| try install_args.pkgs.append(allocator, p);
+                install_args.filter_repo = false;
+                install_args.filter_aur = false;
+                install_args.filter_appimage = false;
+                runInstall(allocator, io, init.environ_map, &cfg, &install_args, stdout, stderr) catch |err| {
+                    if (err != error.PackageFailures) try printCaughtError(stderr, err);
+                    exit_code = 1;
+                };
+            }
+        },
+        .stats => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            applyCliOverrides(&cfg, &args);
+            commands.runStats(allocator, io, init.environ_map, &cfg, args.json, pal, stdout) catch |err| {
+                try printCaughtError(stderr, err);
+                exit_code = 1;
+            };
+        },
+        .doctor => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            applyCliOverrides(&cfg, &args);
+            commands.runDoctor(allocator, io, init.environ_map, &cfg, pal, stdout) catch |err| {
+                try printCaughtError(stderr, err);
+                exit_code = 1;
+            };
+        },
+        .show_config => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            applyCliOverrides(&cfg, &args);
+            commands.runConfig(allocator, &cfg, pal, stdout) catch |err| {
+                try printCaughtError(stderr, err);
+                exit_code = 1;
+            };
+        },
+        .foreign_status => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            var idx = ensureAurIndex(allocator, io, init.environ_map, &cfg, args.refresh_index, args.timings, stderr) catch |err| {
+                try printCaughtError(stderr, err);
+                try stderr.flush();
+                return 1;
+            };
+            defer idx.deinit();
+            commands.runForeignStatus(allocator, io, &cfg, &idx, args.json, args.quiet, pal, stdout) catch |err| {
+                try printCaughtError(stderr, err);
+                exit_code = 1;
+            };
+        },
+        .build_local => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            applyCliOverrides(&cfg, &args);
+            exit_code = commands.runBuildLocal(allocator, io, init.environ_map, &cfg, &args, pal, stderr) catch 1;
+        },
+        .open_pkg => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            var idx = ensureAurIndex(allocator, io, init.environ_map, &cfg, false, false, stderr) catch |err| {
+                try printCaughtError(stderr, err);
+                try stderr.flush();
+                return 1;
+            };
+            defer idx.deinit();
+            for (args.pkgs.items) |pkg| {
+                commands.runOpenPkg(allocator, io, init.environ_map, &cfg, &idx, pkg, stdout, stderr) catch {
+                    exit_code = 1;
+                };
+            }
         },
         .pacman_passthrough => {
             const sudo_prog = blk: {
@@ -203,7 +306,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             };
             defer cfg.deinit(allocator);
-            runApp(allocator, io, init.environ_map, &cfg, &args, stdout, stderr) catch |err| {
+            runApp(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr) catch |err| {
                 try stderr.print("zap app error: {t}\n", .{err});
                 exit_code = 1;
             };
@@ -241,7 +344,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             };
             defer cfg.deinit(allocator);
-            runInfo(allocator, io, init.environ_map, &cfg, &args, stdout, stderr) catch |err| {
+            runInfo(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr) catch |err| {
                 try printCaughtError(stderr, err);
                 exit_code = 1;
             };
@@ -270,8 +373,7 @@ pub fn main(init: std.process.Init) !u8 {
                 try stderr.flush();
                 return 1;
             };
-            // Match pacman -Qu / paru -Qua exit code semantics (0 = updates exist, 1 = none).
-            if (count == 0) exit_code = 1;
+            if (count == 0 and !args.json) exit_code = 1;
         },
         .clean_cache => {
             var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
@@ -324,15 +426,22 @@ pub fn main(init: std.process.Init) !u8 {
             };
             defer cfg.deinit(allocator);
             applyCliOverrides(&cfg, &args);
-            if (c.geteuid() == 0) {
-                try stderr.writeAll("zap: refusing to build AUR packages as root.\n");
-                try stderr.flush();
-                return 1;
+            if (args.dry_run) {
+                var preview_args = args;
+                preview_args.filter_aur = true;
+                preview_args.filter_repo = false;
+                try runUpgradePreview(allocator, io, init.environ_map, &cfg, &preview_args, pal, stdout, stderr);
+            } else {
+                if (c.geteuid() == 0) {
+                    try stderr.writeAll("zap: refusing to build AUR packages as root.\n");
+                    try stderr.flush();
+                    return 1;
+                }
+                runAurInstallOrUpdate(allocator, io, init.environ_map, &cfg, &args, &.{}, pal, stderr) catch |err| {
+                    if (err != error.PackageFailures) try printCaughtError(stderr, err);
+                    exit_code = 1;
+                };
             }
-            runAurInstallOrUpdate(allocator, io, init.environ_map, &cfg, &args, &.{}, stderr) catch |err| {
-                if (err != error.PackageFailures) try printCaughtError(stderr, err);
-                exit_code = 1;
-            };
         },
         .sysupgrade => {
             var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
@@ -342,22 +451,26 @@ pub fn main(init: std.process.Init) !u8 {
             };
             defer cfg.deinit(allocator);
             applyCliOverrides(&cfg, &args);
-            const pac_rc = runPacmanUpgrade(allocator, io, init.environ_map, &cfg, &args) catch 1;
-            if (pac_rc != 0) {
-                exit_code = pac_rc;
-            } else if (!args.filter_repo) {
-                if (c.geteuid() == 0) {
-                    try stderr.writeAll("zap: skipping AUR/AppImage upgrades as root.\n");
-                } else if (!args.filter_appimage) {
-                    runAurInstallOrUpdate(allocator, io, init.environ_map, &cfg, &args, &.{}, stderr) catch |err| {
-                        if (err != error.PackageFailures) try printCaughtError(stderr, err);
-                        exit_code = 1;
-                    };
-                }
-                if (exit_code == 0 and c.geteuid() != 0 and (cfg.appimage_upgrade or args.filter_appimage)) {
-                    AppImage.updateAll(allocator, io, init.environ_map, &cfg, null, stderr) catch |err| {
-                        try stderr.print("warning: AppImage upgrade error: {t}\n", .{err});
-                    };
+            if (args.dry_run) {
+                try runUpgradePreview(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr);
+            } else {
+                const pac_rc = runPacmanUpgrade(allocator, io, init.environ_map, &cfg, &args) catch 1;
+                if (pac_rc != 0) {
+                    exit_code = pac_rc;
+                } else if (!args.filter_repo) {
+                    if (c.geteuid() == 0) {
+                        try stderr.writeAll("zap: skipping AUR/AppImage upgrades as root.\n");
+                    } else if (!args.filter_appimage) {
+                        runAurInstallOrUpdate(allocator, io, init.environ_map, &cfg, &args, &.{}, pal, stderr) catch |err| {
+                            if (err != error.PackageFailures) try printCaughtError(stderr, err);
+                            exit_code = 1;
+                        };
+                    }
+                    if (exit_code == 0 and c.geteuid() != 0 and (cfg.appimage_upgrade or args.filter_appimage)) {
+                        AppImage.updateAll(allocator, io, init.environ_map, &cfg, null, stderr) catch |err| {
+                            try stderr.print("warning: AppImage upgrade error: {t}\n", .{err});
+                        };
+                    }
                 }
             }
         },
@@ -367,42 +480,6 @@ pub fn main(init: std.process.Init) !u8 {
     try stderr.flush();
     return exit_code;
 }
-
-const help_text =
-    \\usage: zap [operation] [options] [targets...]
-    \\
-    \\  all-in-one (pacman + AUR + AppImage):
-    \\    zap                         upgrade official repos, AUR, and AppImages
-    \\    zap <query...>              interactive search & install (supports 1-3 ^2)
-    \\    zap -S <pkg|repo/pkg|aur/pkg|gh:o/r|*.AppImage>
-    \\                                install from repo, AUR, or AppImage
-    \\    zap -Ss <word1> [word2]...  merged multi-word search (--repo|--aur|--appimage)
-    \\    zap -Si <pkg|repo/pkg|aur/pkg>  show repo, AUR, or AppImage info
-    \\    zap -Sp <pkg>               print dependency plan without installing
-    \\    zap -Syu / -Syua / -Sua     upgrade all / upgrade AUR only
-    \\    zap -Qu / -Qua / -Qur       list all / AUR / official pending updates
-    \\    zap -Yc / --clean           remove unneeded orphaned dependencies
-    \\    zap -Sc / -Scc              clean pacman and zap caches
-    \\    zap -G / -Gp <pkg>          fetch or print AUR PKGBUILD
-    \\    zap -R / -Q / -F / -U ...   transparent pacman passthrough
-    \\
-    \\  AppImage manager:
-    \\    zap app search <query>      search cached AppImageHub catalog
-    \\    zap app install <src>       install local file, URL, gh:owner/repo, or Hub name
-    \\    zap app list / info <id>    list or inspect installed AppImages
-    \\    zap app update [id]         update managed AppImages
-    \\    zap app remove <id>         uninstall AppImage, symlink, desktop entry & icon
-    \\    zap app sync / doctor       refresh AppImageHub catalog / check readiness
-    \\
-    \\  paru/yay & speed flags:
-    \\    -a / --aur / --repo         restrict to AUR or official repositories
-    \\    --devel / --nodevel         enable or skip -git/-vcs upstream checks
-    \\    --refresh-index             force conditional sync of mmap AUR index
-    \\    --no-tmpfs / --no-fast-pkg  disable tmpfs BUILDDIR or uncompressed PKGEXT
-    \\    --ccache / --sccache / --mold   opt-in build accelerators
-    \\    --needed / --noconfirm / --timings
-    \\
-;
 
 fn applyCliOverrides(cfg: *Config, args: *const Args) void {
     if (args.no_tmpfs) cfg.use_tmpfs = false;
@@ -504,13 +581,17 @@ fn openAlpmCache(
     return cache;
 }
 
+fn writeJsonStr(w: *Io.Writer, s: []const u8) !void {
+    try std.json.Stringify.value(s, .{}, w);
+}
+
 fn runSearch(
     allocator: std.mem.Allocator,
     io: Io,
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
-    pal: Palette,
+    pal: ui.Palette,
     tokens: []const []const u8,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
@@ -523,24 +604,47 @@ fn runSearch(
     var alpm_cache = try openAlpmCache(allocator, io, cfg, args.timings, stderr);
     defer alpm_cache.deinit();
 
+    if (args.json) try stdout.writeByte('[');
+    var json_first = true;
+
     if (show_repo) {
         const t = Timer.start(args.timings);
         const hits = try alpm_cache.searchTokens(allocator, tokens);
         defer allocator.free(hits);
         t.report(stderr, "repo_simd_search");
         for (hits) |h| {
-            if (h.installedVersion()) |iv| {
-                try stdout.print("{s}{s}/{s}{s} {s}{s}{s} {s}[installed: {s}]{s}\n    {s}\n", .{
-                    pal.magenta, h.repo(),    h.name(),        pal.reset,
-                    pal.green,   h.version(), pal.reset,       pal.cyan,
-                    iv,          pal.reset,   h.description(),
-                });
-            } else {
-                try stdout.print("{s}{s}/{s}{s} {s}{s}{s}\n    {s}\n", .{
-                    pal.magenta, h.repo(),    h.name(),  pal.reset,
-                    pal.green,   h.version(), pal.reset, h.description(),
-                });
+            if (args.json) {
+                if (!json_first) try stdout.writeByte(',');
+                json_first = false;
+                try stdout.writeAll("{\"source\":\"repo\",\"repo\":");
+                try writeJsonStr(stdout, h.repo());
+                try stdout.writeAll(",\"name\":");
+                try writeJsonStr(stdout, h.name());
+                try stdout.writeAll(",\"version\":");
+                try writeJsonStr(stdout, h.version());
+                try stdout.writeAll(",\"description\":");
+                try writeJsonStr(stdout, h.description());
+                try stdout.writeByte('}');
+                continue;
             }
+            if (args.quiet) {
+                try stdout.print("{s}\n", .{h.name()});
+                continue;
+            }
+            try stdout.print("{s}{s}/{s}", .{ pal.magenta, h.repo(), pal.reset });
+            try ui.writeHighlighted(stdout, pal, pal.bold, h.name(), tokens);
+            try stdout.print(" {s}{s}{s}", .{ pal.green, h.version(), pal.reset });
+            if (h.installedVersion()) |iv| {
+                const upgradable = Alpm.isNewerThan(allocator, h.version(), iv) catch false;
+                if (upgradable) {
+                    try stdout.print(" {s}[installed: {s} -> {s}]{s}", .{ pal.yellow, iv, h.version(), pal.reset });
+                } else {
+                    try stdout.print(" {s}[installed: {s}]{s}", .{ pal.cyan, iv, pal.reset });
+                }
+            }
+            try stdout.writeAll("\n    ");
+            try ui.writeHighlighted(stdout, pal, pal.dim, h.description(), tokens);
+            try stdout.writeByte('\n');
         }
     }
 
@@ -548,25 +652,55 @@ fn runSearch(
         var idx = try ensureAurIndex(allocator, io, environ_map, cfg, args.refresh_index, args.timings, stderr);
         defer idx.deinit();
         const t = Timer.start(args.timings);
-        const hits = try idx.searchTokens(allocator, tokens, 50);
+        const hits = try idx.searchTokensSorted(allocator, tokens, args.limit, args.sort_mode);
         defer allocator.free(hits);
         t.report(stderr, "aur_index_simd_search");
         for (hits) |h| {
-            const iv = alpm_cache.installedVersion(h.pkg.name());
-            if (iv) |ver| {
-                try stdout.print("{s}aur/{s}{s}{s} {s}{s}{s} (+{d} {d:.2}) {s}[installed: {s}]{s}\n    {s}\n", .{
-                    pal.blue,             pal.bold,        h.pkg.name(), pal.reset,
-                    pal.green,            h.pkg.version(), pal.reset,    h.pkg.rec.num_votes,
-                    h.pkg.rec.popularity, pal.cyan,        ver,          pal.reset,
-                    h.pkg.description(),
+            if (args.json) {
+                if (!json_first) try stdout.writeByte(',');
+                json_first = false;
+                try stdout.writeAll("{\"source\":\"aur\",\"repo\":\"aur\",\"name\":");
+                try writeJsonStr(stdout, h.pkg.name());
+                try stdout.writeAll(",\"version\":");
+                try writeJsonStr(stdout, h.pkg.version());
+                try stdout.print(",\"votes\":{d},\"popularity\":{d:.2},\"out_of_date\":{},\"orphan\":{},\"description\":", .{
+                    h.pkg.rec.num_votes,
+                    h.pkg.rec.popularity,
+                    h.pkg.rec.out_of_date > 0,
+                    h.pkg.maintainer().len == 0,
                 });
-            } else {
-                try stdout.print("{s}aur/{s}{s}{s} {s}{s}{s} (+{d} {d:.2})\n    {s}\n", .{
-                    pal.blue,             pal.bold,            h.pkg.name(), pal.reset,
-                    pal.green,            h.pkg.version(),     pal.reset,    h.pkg.rec.num_votes,
-                    h.pkg.rec.popularity, h.pkg.description(),
-                });
+                try writeJsonStr(stdout, h.pkg.description());
+                try stdout.writeByte('}');
+                continue;
             }
+            if (args.quiet) {
+                try stdout.print("{s}\n", .{h.pkg.name()});
+                continue;
+            }
+            try stdout.print("{s}aur/{s}", .{ pal.blue, pal.reset });
+            try ui.writeHighlighted(stdout, pal, pal.bold, h.pkg.name(), tokens);
+            try stdout.print(" {s}{s}{s} {s}(+{d} {d:.2}){s}", .{
+                pal.green, h.pkg.version(),     pal.reset,
+                pal.dim,   h.pkg.rec.num_votes, h.pkg.rec.popularity,
+                pal.reset,
+            });
+            if (h.pkg.rec.out_of_date > 0) {
+                try stdout.print(" {s}[out-of-date]{s}", .{ pal.yellow, pal.reset });
+            }
+            if (h.pkg.maintainer().len == 0) {
+                try stdout.print(" {s}[orphan]{s}", .{ pal.red, pal.reset });
+            }
+            if (alpm_cache.installedVersion(h.pkg.name())) |ver| {
+                const upgradable = Alpm.isNewerThan(allocator, h.pkg.version(), ver) catch false;
+                if (upgradable) {
+                    try stdout.print(" {s}[installed: {s} -> {s}]{s}", .{ pal.yellow, ver, h.pkg.version(), pal.reset });
+                } else {
+                    try stdout.print(" {s}[installed: {s}]{s}", .{ pal.cyan, ver, pal.reset });
+                }
+            }
+            try stdout.writeAll("\n    ");
+            try ui.writeHighlighted(stdout, pal, pal.dim, h.pkg.description(), tokens);
+            try stdout.writeByte('\n');
         }
     }
 
@@ -581,16 +715,35 @@ fn runSearch(
                 }
                 for (hits) |it| {
                     const src = it.github_repo orelse (it.download_url orelse "");
-                    try stdout.print("{s}appimage/{s}{s}{s} {s}({s}){s}\n    {s}\n", .{
-                        pal.magenta, pal.bold, it.name,   pal.reset,
-                        pal.cyan,    src,      pal.reset, it.description,
-                    });
+                    if (args.json) {
+                        if (!json_first) try stdout.writeByte(',');
+                        json_first = false;
+                        try stdout.writeAll("{\"source\":\"appimage\",\"repo\":\"appimage\",\"name\":");
+                        try writeJsonStr(stdout, it.name);
+                        try stdout.writeAll(",\"ref\":");
+                        try writeJsonStr(stdout, src);
+                        try stdout.writeAll(",\"description\":");
+                        try writeJsonStr(stdout, it.description);
+                        try stdout.writeByte('}');
+                        continue;
+                    }
+                    if (args.quiet) {
+                        try stdout.print("{s}\n", .{it.name});
+                        continue;
+                    }
+                    try stdout.print("{s}appimage/{s}", .{ pal.magenta, pal.reset });
+                    try ui.writeHighlighted(stdout, pal, pal.bold, it.name, tokens);
+                    try stdout.print(" {s}({s}){s}\n    ", .{ pal.cyan, src, pal.reset });
+                    try ui.writeHighlighted(stdout, pal, pal.dim, it.description, tokens);
+                    try stdout.writeByte('\n');
                 }
             } else |_| {}
-        } else if (args.filter_appimage) {
+        } else if (args.filter_appimage and !args.json) {
             try stderr.writeAll("hint: run `zap app sync` to cache the AppImageHub catalog.\n");
         }
     }
+
+    if (args.json) try stdout.writeAll("]\n");
 }
 
 const Choice = struct {
@@ -605,7 +758,7 @@ fn runInteractive(
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
-    pal: Palette,
+    pal: ui.Palette,
     tokens: []const []const u8,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
@@ -622,11 +775,16 @@ fn runInteractive(
         for (repo_hits) |h| {
             if (choices.items.len >= 20) break;
             const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ h.repo(), h.name() });
-            const disp = try std.fmt.allocPrint(allocator, "{s}{s}/{s}{s} {s}{s}{s} — {s}", .{
-                pal.magenta, h.repo(),    h.name(),  pal.reset,
-                pal.green,   h.version(), pal.reset, h.description(),
-            });
-            try choices.append(allocator, .{ .kind = .repo, .target = target, .display = disp });
+            var row: Io.Writer.Allocating = .init(allocator);
+            try row.writer.print("{s}{s}/{s}", .{ pal.magenta, h.repo(), pal.reset });
+            try ui.writeHighlighted(&row.writer, pal, pal.bold, h.name(), tokens);
+            try row.writer.print(" {s}{s}{s}", .{ pal.green, h.version(), pal.reset });
+            if (h.installedVersion()) |iv| {
+                try row.writer.print(" {s}[installed: {s}]{s}", .{ pal.cyan, iv, pal.reset });
+            }
+            try row.writer.print(" {s}—{s} ", .{ pal.dim, pal.reset });
+            try ui.writeHighlighted(&row.writer, pal, pal.dim, h.description(), tokens);
+            try choices.append(allocator, .{ .kind = .repo, .target = target, .display = try row.toOwnedSlice() });
         }
     }
 
@@ -634,16 +792,22 @@ fn runInteractive(
         if (ensureAurIndex(allocator, io, environ_map, cfg, args.refresh_index, args.timings, stderr)) |idx_val| {
             var idx = idx_val;
             defer idx.deinit();
-            const aur_hits = try idx.searchTokens(allocator, tokens, 20);
+            const aur_hits = try idx.searchTokensSorted(allocator, tokens, 20, args.sort_mode);
             defer allocator.free(aur_hits);
             for (aur_hits) |h| {
                 if (choices.items.len >= 35) break;
-                const disp = try std.fmt.allocPrint(allocator, "{s}aur/{s}{s} {s}{s}{s} (+{d}) — {s}", .{
-                    pal.blue,            h.pkg.name(),        pal.reset,
-                    pal.green,           h.pkg.version(),     pal.reset,
-                    h.pkg.rec.num_votes, h.pkg.description(),
-                });
-                try choices.append(allocator, .{ .kind = .aur, .target = try allocator.dupe(u8, h.pkg.name()), .display = disp });
+                var row: Io.Writer.Allocating = .init(allocator);
+                try row.writer.print("{s}aur/{s}", .{ pal.blue, pal.reset });
+                try ui.writeHighlighted(&row.writer, pal, pal.bold, h.pkg.name(), tokens);
+                try row.writer.print(" {s}{s}{s} {s}(+{d}){s}", .{ pal.green, h.pkg.version(), pal.reset, pal.dim, h.pkg.rec.num_votes, pal.reset });
+                if (h.pkg.rec.out_of_date > 0) try row.writer.print(" {s}[OOD]{s}", .{ pal.yellow, pal.reset });
+                if (h.pkg.maintainer().len == 0) try row.writer.print(" {s}[orphan]{s}", .{ pal.red, pal.reset });
+                if (alpm_cache.installedVersion(h.pkg.name())) |iv| {
+                    try row.writer.print(" {s}[installed: {s}]{s}", .{ pal.cyan, iv, pal.reset });
+                }
+                try row.writer.print(" {s}—{s} ", .{ pal.dim, pal.reset });
+                try ui.writeHighlighted(&row.writer, pal, pal.dim, h.pkg.description(), tokens);
+                try choices.append(allocator, .{ .kind = .aur, .target = try allocator.dupe(u8, h.pkg.name()), .display = try row.toOwnedSlice() });
             }
         } else |_| {}
     }
@@ -661,8 +825,8 @@ fn runInteractive(
                     try std.fmt.allocPrint(allocator, "gh:{s}", .{g})
                 else
                     try std.fmt.allocPrint(allocator, "appimage:{s}", .{it.name});
-                const disp = try std.fmt.allocPrint(allocator, "{s}appimage/{s}{s} — {s}", .{
-                    pal.magenta, it.name, pal.reset, it.description,
+                const disp = try std.fmt.allocPrint(allocator, "{s}appimage/{s}{s}{s} {s}— {s}{s}", .{
+                    pal.magenta, pal.bold, it.name, pal.reset, pal.dim, it.description, pal.reset,
                 });
                 try choices.append(allocator, .{ .kind = .appimage, .target = spec, .display = disp });
             }
@@ -680,7 +844,7 @@ fn runInteractive(
         i -= 1;
         try stdout.print("{s}{d: >2}{s} {s}\n", .{ pal.cyan, i + 1, pal.reset, choices.items[i].display });
     }
-    try stdout.print("{s}==>{s} Packages to install (eg: 1 2 3, 1-3, ^4): ", .{ pal.green, pal.reset });
+    try stdout.print("{s}==>{s} Packages to install {s}(eg: 1 2, 1-3, ^2, all){s}: ", .{ pal.mint, pal.reset, pal.dim, pal.reset });
     try stdout.flush();
 
     var stdin_buf: [256]u8 = undefined;
@@ -716,39 +880,59 @@ fn runInteractive(
     }
     if (aur_pkgs.items.len > 0) {
         if (c.geteuid() == 0) return error.RefusingRootBuild;
-        try runAurInstallOrUpdate(allocator, io, environ_map, cfg, args, aur_pkgs.items, stderr);
+        try runAurInstallOrUpdate(allocator, io, environ_map, cfg, args, aur_pkgs.items, pal, stderr);
     }
     for (app_pkgs.items) |spec| {
         try AppImage.install(allocator, io, environ_map, cfg, spec, stderr);
     }
 }
 
-fn printAurInfoView(stdout: *Io.Writer, view: AurIndex.PackageView) !void {
-    try stdout.print(
-        \\Repository      : aur
-        \\Name            : {s}
-        \\Package Base    : {s}
-        \\Version         : {s}
-        \\Description     : {s}
-        \\URL             : {s}
-        \\AUR URL         : https://aur.archlinux.org/packages/{s}
-        \\Maintainer      : {s}
-        \\Votes           : {d}
-        \\Popularity      : {d:.2}
-        \\Out of date     : {s}
-        \\
-    , .{
-        view.name(),
-        view.pkgbase(),
-        view.version(),
-        view.description(),
-        view.url(),
-        view.name(),
-        if (view.maintainer().len > 0) view.maintainer() else "(orphan)",
-        view.rec.num_votes,
-        view.rec.popularity,
-        if (view.rec.out_of_date > 0) "Yes" else "No",
-    });
+fn writeListKv(stdout: *Io.Writer, pal: ui.Palette, label: []const u8, view: AurIndex.PackageView, ls: AurIndex.ListSlice) !void {
+    if (ls.count == 0) return;
+    try stdout.print("  {s}{s:<17}{s} :", .{ pal.bold, label, pal.reset });
+    for (0..ls.count) |i| {
+        try stdout.print(" {s}", .{view.listSlice(ls, i)});
+    }
+    try stdout.writeByte('\n');
+}
+
+fn printAurInfoView(stdout: *Io.Writer, pal: ui.Palette, alpm_cache: *const AlpmCache, view: AurIndex.PackageView) !void {
+    var d1: [32]u8 = undefined;
+    var d2: [32]u8 = undefined;
+    var d3: [32]u8 = undefined;
+    var vb: [64]u8 = undefined;
+
+    try ui.kv(stdout, pal, "Repository", "aur");
+    try ui.kv(stdout, pal, "Name", view.name());
+    try ui.kv(stdout, pal, "Package Base", view.pkgbase());
+    try stdout.print("  {s}{s:<17}{s} : {s}{s}{s}\n", .{ pal.bold, "Version", pal.reset, pal.green, view.version(), pal.reset });
+    if (alpm_cache.installedVersion(view.name())) |iv| {
+        try stdout.print("  {s}{s:<17}{s} : {s}{s}{s}\n", .{ pal.bold, "Installed", pal.reset, pal.cyan, iv, pal.reset });
+    }
+    try ui.kv(stdout, pal, "Description", view.description());
+    try ui.kv(stdout, pal, "URL", if (view.url().len > 0) view.url() else "(none)");
+    try stdout.print("  {s}{s:<17}{s} : https://aur.archlinux.org/packages/{s}\n", .{ pal.bold, "AUR URL", pal.reset, view.name() });
+    if (view.maintainer().len > 0) {
+        try ui.kv(stdout, pal, "Maintainer", view.maintainer());
+    } else {
+        try stdout.print("  {s}{s:<17}{s} : {s}(orphan){s}\n", .{ pal.bold, "Maintainer", pal.reset, pal.red, pal.reset });
+    }
+    try writeListKv(stdout, pal, "Licenses", view, view.rec.license);
+    try writeListKv(stdout, pal, "Provides", view, view.rec.provides);
+    try writeListKv(stdout, pal, "Conflicts", view, view.rec.conflicts);
+    try writeListKv(stdout, pal, "Replaces", view, view.rec.replaces);
+    try writeListKv(stdout, pal, "Depends On", view, view.rec.depends);
+    try writeListKv(stdout, pal, "Make Deps", view, view.rec.make_depends);
+    try writeListKv(stdout, pal, "Check Deps", view, view.rec.check_depends);
+    try writeListKv(stdout, pal, "Optional Deps", view, view.rec.opt_depends);
+    try ui.kv(stdout, pal, "Votes / Pop", std.fmt.bufPrint(&vb, "{d} / {d:.2}", .{ view.rec.num_votes, view.rec.popularity }) catch "?");
+    try ui.kv(stdout, pal, "First Submitted", ui.formatDate(&d1, view.rec.first_submitted));
+    try ui.kv(stdout, pal, "Last Modified", ui.formatDate(&d2, view.rec.last_modified));
+    if (view.rec.out_of_date > 0) {
+        try stdout.print("  {s}{s:<17}{s} : {s}Yes ({s}){s}\n", .{ pal.bold, "Out of Date", pal.reset, pal.yellow, ui.formatDate(&d3, view.rec.out_of_date), pal.reset });
+    } else {
+        try ui.kv(stdout, pal, "Out of Date", "No");
+    }
 }
 
 fn runInfo(
@@ -757,6 +941,7 @@ fn runInfo(
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
+    pal: ui.Palette,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !void {
@@ -775,7 +960,7 @@ fn runInfo(
             if (mem.eql(u8, prefix, "aur")) {
                 if (idx_opt) |*idx| {
                     if (idx.get(spec.name)) |view| {
-                        try printAurInfoView(stdout, view);
+                        try printAurInfoView(stdout, pal, &alpm_cache, view);
                         continue;
                     }
                 }
@@ -803,7 +988,7 @@ fn runInfo(
         if (!args.filter_repo) {
             if (idx_opt) |*idx| {
                 if (idx.get(spec.name)) |view| {
-                    try printAurInfoView(stdout, view);
+                    try printAurInfoView(stdout, pal, &alpm_cache, view);
                     continue;
                 }
             }
@@ -815,13 +1000,62 @@ fn runInfo(
     }
 }
 
+fn stripDepName(raw: []const u8) []const u8 {
+    var s = mem.trim(u8, raw, " \t");
+    for ([_][]const u8{ ">=", "<=", "==", "=", ">", "<" }) |op| {
+        if (mem.indexOf(u8, s, op)) |i| {
+            s = mem.trim(u8, s[0..i], " \t");
+            break;
+        }
+    }
+    return s;
+}
+
+fn printDepNode(
+    stdout: *Io.Writer,
+    pal: ui.Palette,
+    alpm_cache: *const AlpmCache,
+    idx: *const AurIndex,
+    visited: *std.StringHashMapUnmanaged(void),
+    allocator: std.mem.Allocator,
+    raw_dep: []const u8,
+    kind_label: []const u8,
+    depth: usize,
+) !void {
+    const dep_name = stripDepName(raw_dep);
+    if (dep_name.len == 0) return;
+
+    for (0..depth) |_| try stdout.writeAll("  ");
+    try stdout.print("{s}├─{s} ", .{ pal.dim, pal.reset });
+
+    if (alpm_cache.installedVersion(dep_name)) |iv| {
+        try stdout.print("{s}[installed]{s} {s} {s}({s}, {s}){s}\n", .{ pal.cyan, pal.reset, raw_dep, pal.dim, iv, kind_label, pal.reset });
+        return;
+    }
+    if (alpm_cache.findSyncPkg(dep_name)) |hit| {
+        try stdout.print("{s}[{s}]{s} {s} {s}({s}, {s}){s}\n", .{ pal.green, hit.repo(), pal.reset, raw_dep, pal.dim, hit.version(), kind_label, pal.reset });
+        return;
+    }
+    if (idx.get(dep_name)) |view| {
+        try stdout.print("{s}[aur]{s} {s} {s}({s}, {s}){s}\n", .{ pal.blue, pal.reset, raw_dep, pal.dim, view.version(), kind_label, pal.reset });
+        if (depth < 3 and !visited.contains(view.name())) {
+            try visited.put(allocator, view.name(), {});
+            for (0..view.rec.depends.count) |i| {
+                try printDepNode(stdout, pal, alpm_cache, idx, visited, allocator, view.listSlice(view.rec.depends, i), "dep", depth + 1);
+            }
+        }
+        return;
+    }
+    try stdout.print("{s}[provider/missing]{s} {s} {s}({s}){s}\n", .{ pal.yellow, pal.reset, raw_dep, pal.dim, kind_label, pal.reset });
+}
+
 fn runPlan(
     allocator: std.mem.Allocator,
     io: Io,
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
-    pal: Palette,
+    pal: ui.Palette,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !void {
@@ -829,6 +1063,9 @@ fn runPlan(
     defer alpm_cache.deinit();
     var idx = try ensureAurIndex(allocator, io, environ_map, cfg, args.refresh_index, args.timings, stderr);
     defer idx.deinit();
+
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    defer visited.deinit(allocator);
 
     for (args.pkgs.items) |raw_pkg| {
         if (AppImage.looksLikeAppImageTarget(raw_pkg)) {
@@ -843,30 +1080,111 @@ fn runPlan(
             else
                 alpm_cache.findSyncPkg(spec.name);
             if (sync_hit) |hit| {
-                try stdout.print("{s}[{s}]{s} {s} {s}\n", .{ pal.green, hit.repo(), pal.reset, hit.name(), hit.version() });
+                try stdout.print("{s}[{s}]{s} {s}{s}{s} {s}\n", .{ pal.green, hit.repo(), pal.reset, pal.bold, hit.name(), pal.reset, hit.version() });
                 continue;
             }
         }
         if (idx.get(spec.name)) |view| {
-            try stdout.print("{s}[aur]{s} {s} {s} (base: {s})\n", .{ pal.blue, pal.reset, view.name(), view.version(), view.pkgbase() });
-            if (view.rec.depends.count > 0) {
-                try stdout.writeAll("  depends     :");
-                for (0..view.rec.depends.count) |i| {
-                    try stdout.print(" {s}", .{view.listSlice(view.rec.depends, i)});
-                }
-                try stdout.writeByte('\n');
+            try stdout.print("{s}[aur]{s} {s}{s}{s} {s} {s}(base: {s}){s}\n", .{ pal.blue, pal.reset, pal.bold, view.name(), pal.reset, view.version(), pal.dim, view.pkgbase(), pal.reset });
+            try visited.put(allocator, view.name(), {});
+            for (0..view.rec.depends.count) |i| {
+                try printDepNode(stdout, pal, &alpm_cache, &idx, &visited, allocator, view.listSlice(view.rec.depends, i), "dep", 0);
             }
-            if (view.rec.make_depends.count > 0) {
-                try stdout.writeAll("  makedepends :");
-                for (0..view.rec.make_depends.count) |i| {
-                    try stdout.print(" {s}", .{view.listSlice(view.rec.make_depends, i)});
-                }
-                try stdout.writeByte('\n');
+            for (0..view.rec.make_depends.count) |i| {
+                try printDepNode(stdout, pal, &alpm_cache, &idx, &visited, allocator, view.listSlice(view.rec.make_depends, i), "make", 0);
             }
         } else {
-            try stdout.print("[missing] {s}\n", .{raw_pkg});
+            try stdout.print("{s}[missing]{s} {s}\n", .{ pal.red, pal.reset, raw_pkg });
         }
     }
+}
+
+fn runUpgradePreview(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const Config,
+    args: *const Args,
+    pal: ui.Palette,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !void {
+    try ui.boxHeader(stdout, pal, "zap Upgrade Preview (--dry-run)", "No packages will be modified");
+
+    var alpm_cache = try openAlpmCache(allocator, io, cfg, args.timings, stderr);
+    defer alpm_cache.deinit();
+
+    var repo_n: usize = 0;
+    var aur_n: usize = 0;
+    var core_n: usize = 0;
+
+    if (!args.filter_aur) {
+        for (alpm_cache.local_records) |*rec| {
+            const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
+            if (lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
+            const nv = lv.syncNewVersion() orelse continue;
+            if (repo_n == 0) try ui.section(stdout, pal, "Official Repository Updates");
+            repo_n += 1;
+            const is_core = ui.isCriticalPkg(lv.name());
+            if (is_core) core_n += 1;
+            try stdout.print("  {s}{s:<30}{s} {s} -> {s}{s}{s}", .{ pal.bold, lv.name(), pal.reset, lv.version(), pal.green, nv, pal.reset });
+            if (is_core) try stdout.print(" {s}[CORE]{s}", .{ pal.red, pal.reset });
+            try stdout.writeByte('\n');
+        }
+    }
+
+    if (!args.filter_repo) {
+        var foreign_names: std.ArrayList([]const u8) = .empty;
+        for (alpm_cache.local_records) |*rec| {
+            const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
+            if (!lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
+            try foreign_names.append(allocator, lv.name());
+        }
+        if (foreign_names.items.len > 0) {
+            var req = Request.init(allocator, io);
+            defer req.deinit();
+            if (aur.queryAll(allocator, &req, foreign_names.items)) |resp| {
+                defer allocator.free(resp.results);
+                for (resp.results) |info_item| {
+                    const lv = alpm_cache.getLocal(info_item.name) orelse continue;
+                    if (try Alpm.isNewerThan(allocator, info_item.version, lv.version())) {
+                        if (aur_n == 0) try ui.section(stdout, pal, "AUR Updates");
+                        aur_n += 1;
+                        try stdout.print("  {s}{s:<30}{s} {s} -> {s}{s}{s} {s}[AUR]{s}\n", .{
+                            pal.bold, info_item.name, pal.reset, lv.version(), pal.green, info_item.version, pal.reset, pal.blue, pal.reset,
+                        });
+                    }
+                }
+            } else |_| {
+                try stderr.writeAll("warning: live AUR check failed; falling back to local index.\n");
+                if (ensureAurIndex(allocator, io, environ_map, cfg, false, false, stderr)) |idx_val| {
+                    var idx = idx_val;
+                    defer idx.deinit();
+                    for (foreign_names.items) |fname| {
+                        const lv = alpm_cache.getLocal(fname) orelse continue;
+                        const view = idx.get(fname) orelse continue;
+                        if (try Alpm.isNewerThan(allocator, view.version(), lv.version())) {
+                            if (aur_n == 0) try ui.section(stdout, pal, "AUR Updates (cached)");
+                            aur_n += 1;
+                            try stdout.print("  {s}{s:<30}{s} {s} -> {s}{s}{s} {s}[AUR]{s}\n", .{
+                                pal.bold, fname, pal.reset, lv.version(), pal.green, view.version(), pal.reset, pal.blue, pal.reset,
+                            });
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    var l1_buf: [96]u8 = undefined;
+    var l2_buf: [96]u8 = undefined;
+    const l1 = std.fmt.bufPrint(&l1_buf, "Pending: {d} repo · {d} AUR ({d} total)", .{ repo_n, aur_n, repo_n + aur_n }) catch "";
+    const l2 = if (core_n > 0)
+        std.fmt.bufPrint(&l2_buf, "Notice : {d} [CORE] package(s) — reboot advised after upgrade", .{core_n}) catch ""
+    else
+        "Status : No core reboot-sensitive packages pending";
+    try stdout.writeByte('\n');
+    try ui.boxFooter(stdout, pal, core_n == 0, if (repo_n + aur_n == 0) "System Up to Date" else "Preview Complete", &.{ l1, l2 });
 }
 
 fn runListUpdates(
@@ -875,7 +1193,7 @@ fn runListUpdates(
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
-    pal: Palette,
+    pal: ui.Palette,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !usize {
@@ -888,18 +1206,37 @@ fn runListUpdates(
     defer alpm_cache.deinit();
 
     var count: usize = 0;
+    var json_first = true;
+    if (args.json) try stdout.writeByte('[');
+
+    const emitUpdate = struct {
+        fn call(w: *Io.Writer, p: ui.Palette, quiet: bool, as_json: bool, first: *bool, source: []const u8, name: []const u8, old_v: []const u8, new_v: []const u8) !void {
+            if (as_json) {
+                if (!first.*) try w.writeByte(',');
+                first.* = false;
+                try w.print("{{\"source\":\"{s}\",\"name\":", .{source});
+                try writeJsonStr(w, name);
+                try w.writeAll(",\"old_version\":");
+                try writeJsonStr(w, old_v);
+                try w.writeAll(",\"new_version\":");
+                try writeJsonStr(w, new_v);
+                try w.print(",\"core\":{}}}", .{ui.isCriticalPkg(name)});
+                return;
+            }
+            if (quiet) {
+                try w.print("{s}\n", .{name});
+                return;
+            }
+            try w.print("{s}{s}{s} {s} -> {s}{s}{s}\n", .{ p.bold, name, p.reset, old_v, p.green, new_v, p.reset });
+        }
+    }.call;
 
     if (show_repo) {
         for (alpm_cache.local_records) |*rec| {
             const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
-            if (lv.isForeign()) continue;
-            if (cfg.isIgnoredPkg(lv.name())) continue;
+            if (lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
             const new_ver = lv.syncNewVersion() orelse continue;
-            try stdout.print("{s}{s}{s} {s} -> {s}{s}{s}\n", .{
-                pal.bold,     lv.name(), pal.reset,
-                lv.version(), pal.green, new_ver,
-                pal.reset,
-            });
+            try emitUpdate(stdout, pal, args.quiet, args.json, &json_first, "repo", lv.name(), lv.version(), new_ver);
             count += 1;
         }
     }
@@ -910,6 +1247,7 @@ fn runListUpdates(
         const index_very_fresh = !args.refresh_index and stamp.checked_unix > 0 and
             (AurIndex.nowUnix() - stamp.checked_unix < 300);
 
+        var handled = false;
         if (index_very_fresh) {
             if (AurIndex.open(io, allocator, cfg.cache_dir)) |idx_val| {
                 var idx = idx_val;
@@ -919,80 +1257,66 @@ fn runListUpdates(
                     if (!lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
                     const view = idx.get(lv.name()) orelse continue;
                     if (try Alpm.isNewerThan(allocator, view.version(), lv.version())) {
-                        try stdout.print("{s}{s}{s} {s} -> {s}{s}{s}\n", .{
-                            pal.bold,     lv.name(), pal.reset,
-                            lv.version(), pal.green, view.version(),
-                            pal.reset,
-                        });
+                        try emitUpdate(stdout, pal, args.quiet, args.json, &json_first, "aur", lv.name(), lv.version(), view.version());
                         count += 1;
                     }
                 }
-                t_total.report(stderr, "list_updates_mmap_total");
-                return count;
+                handled = true;
             } else |_| {}
         }
 
-        if (!args.refresh_index and (stamp.checked_unix == 0 or AurIndex.nowUnix() - stamp.checked_unix >= cfg.cache_ttl_secs)) {
-            triggerBackgroundIndexRefresh(io, environ_map);
-        }
-
-        var foreign_names: std.ArrayList([]const u8) = .empty;
-        for (alpm_cache.local_records) |*rec| {
-            const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
-            if (!lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
-            try foreign_names.append(allocator, lv.name());
-        }
-
-        if (args.refresh_index) {
-            var idx = try ensureAurIndex(allocator, io, environ_map, cfg, true, args.timings, stderr);
-            defer idx.deinit();
-            for (foreign_names.items) |fname| {
-                const lv = alpm_cache.getLocal(fname) orelse continue;
-                const view = idx.get(fname) orelse continue;
-                if (try Alpm.isNewerThan(allocator, view.version(), lv.version())) {
-                    try stdout.print("{s}{s}{s} {s} -> {s}{s}{s}\n", .{
-                        pal.bold,     fname,     pal.reset,
-                        lv.version(), pal.green, view.version(),
-                        pal.reset,
-                    });
-                    count += 1;
-                }
+        if (!handled) {
+            if (!args.refresh_index and (stamp.checked_unix == 0 or AurIndex.nowUnix() - stamp.checked_unix >= cfg.cache_ttl_secs)) {
+                triggerBackgroundIndexRefresh(io, environ_map);
             }
-        } else if (foreign_names.items.len > 0) {
-            var req = Request.init(allocator, io);
-            defer req.deinit();
-            if (aur.queryAll(allocator, &req, foreign_names.items)) |resp| {
-                defer allocator.free(resp.results);
-                for (resp.results) |info_item| {
-                    const lv = alpm_cache.getLocal(info_item.name) orelse continue;
-                    if (try Alpm.isNewerThan(allocator, info_item.version, lv.version())) {
-                        try stdout.print("{s}{s}{s} {s} -> {s}{s}{s}\n", .{
-                            pal.bold,     info_item.name, pal.reset,
-                            lv.version(), pal.green,      info_item.version,
-                            pal.reset,
-                        });
-                        count += 1;
-                    }
-                }
-            } else |_| {
-                var idx = try ensureAurIndex(allocator, io, environ_map, cfg, false, args.timings, stderr);
+
+            var foreign_names: std.ArrayList([]const u8) = .empty;
+            for (alpm_cache.local_records) |*rec| {
+                const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
+                if (!lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
+                try foreign_names.append(allocator, lv.name());
+            }
+
+            if (args.refresh_index) {
+                var idx = try ensureAurIndex(allocator, io, environ_map, cfg, true, args.timings, stderr);
                 defer idx.deinit();
                 for (foreign_names.items) |fname| {
                     const lv = alpm_cache.getLocal(fname) orelse continue;
                     const view = idx.get(fname) orelse continue;
                     if (try Alpm.isNewerThan(allocator, view.version(), lv.version())) {
-                        try stdout.print("{s}{s}{s} {s} -> {s}{s}{s}\n", .{
-                            pal.bold,     fname,     pal.reset,
-                            lv.version(), pal.green, view.version(),
-                            pal.reset,
-                        });
+                        try emitUpdate(stdout, pal, args.quiet, args.json, &json_first, "aur", fname, lv.version(), view.version());
                         count += 1;
+                    }
+                }
+            } else if (foreign_names.items.len > 0) {
+                var req = Request.init(allocator, io);
+                defer req.deinit();
+                if (aur.queryAll(allocator, &req, foreign_names.items)) |resp| {
+                    defer allocator.free(resp.results);
+                    for (resp.results) |info_item| {
+                        const lv = alpm_cache.getLocal(info_item.name) orelse continue;
+                        if (try Alpm.isNewerThan(allocator, info_item.version, lv.version())) {
+                            try emitUpdate(stdout, pal, args.quiet, args.json, &json_first, "aur", info_item.name, lv.version(), info_item.version);
+                            count += 1;
+                        }
+                    }
+                } else |_| {
+                    var idx = try ensureAurIndex(allocator, io, environ_map, cfg, false, args.timings, stderr);
+                    defer idx.deinit();
+                    for (foreign_names.items) |fname| {
+                        const lv = alpm_cache.getLocal(fname) orelse continue;
+                        const view = idx.get(fname) orelse continue;
+                        if (try Alpm.isNewerThan(allocator, view.version(), lv.version())) {
+                            try emitUpdate(stdout, pal, args.quiet, args.json, &json_first, "aur", fname, lv.version(), view.version());
+                            count += 1;
+                        }
                     }
                 }
             }
         }
     }
 
+    if (args.json) try stdout.writeAll("]\n");
     t_total.report(stderr, "list_updates_total");
     return count;
 }
@@ -1094,6 +1418,26 @@ fn runGetPkgbuild(
             var resp = try http.get(allocator, url, .{ .timeout_secs = 20, .max_bytes = 2 * 1024 * 1024 });
             defer resp.deinit(allocator);
             if (resp.meta.status != 200) return error.HttpErrorStatus;
+
+            const is_tty = c.isatty(std.posix.STDOUT_FILENO) != 0;
+            if (is_tty and !args.raw_output) {
+                if (std.process.spawn(io, .{
+                    .argv = &.{ "bat", "--paging=never", "--style=plain", "--language=bash" },
+                    .environ_map = environ_map,
+                    .stdin = .pipe,
+                    .stdout = .inherit,
+                    .stderr = .inherit,
+                })) |child_val| {
+                    var child = child_val;
+                    if (child.stdin) |*sin| {
+                        sin.writeStreamingAll(io, resp.body) catch {};
+                        sin.close(io);
+                        child.stdin = null;
+                    }
+                    _ = child.wait(io) catch {};
+                    continue;
+                } else |_| {}
+            }
             try stdout.writeAll(resp.body);
         } else {
             const url = try std.fmt.allocPrint(allocator, "{s}/{s}.tar.gz", .{ aur.snapshot, base });
@@ -1149,7 +1493,6 @@ fn runInstall(
             } else if (mem.eql(u8, prefix, "appimage")) {
                 try app_targets.append(allocator, spec.name);
             } else {
-                // Explicit `repo/pkg` such as `extra/ripgrep` or `cachyos/yay` -> pacman -S repo/pkg
                 try repo_targets.append(allocator, raw_pkg);
             }
             continue;
@@ -1177,7 +1520,7 @@ fn runInstall(
             try stderr.writeAll("zap: refusing to build AUR packages as root.\n");
             return error.RefusingRootBuild;
         }
-        try runAurInstallOrUpdate(allocator, io, environ_map, cfg, args, aur_targets.items, stderr);
+        try runAurInstallOrUpdate(allocator, io, environ_map, cfg, args, aur_targets.items, ui.Palette.init(useColor(environ_map)), stderr);
     }
     for (app_targets.items) |t| {
         try AppImage.install(allocator, io, environ_map, cfg, t, stderr);
@@ -1191,6 +1534,7 @@ fn runAurInstallOrUpdate(
     cfg: *const Config,
     args: *const Args,
     pkg_list: []const []const u8,
+    pal: ui.Palette,
     stderr: *Io.Writer,
 ) !void {
     var pacman = try Pacman.init(allocator, io, environ_map);
@@ -1212,8 +1556,8 @@ fn runAurInstallOrUpdate(
         pacman.fast_build_dir = ov.build_dir;
         if (ov.used_tmpfs or ov.used_fast_pkg) {
             try stderr.print("{s}::{s} Build tuning: PKGEXT={s}, tmpfs={s}\n", .{
-                color.bold_foreground_blue,
-                color.reset,
+                pal.blue,
+                pal.reset,
                 if (ov.used_fast_pkg) ".pkg.tar" else "default",
                 if (ov.used_tmpfs) "on" else "off",
             });
@@ -1230,12 +1574,13 @@ fn runApp(
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
+    pal: ui.Palette,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !void {
     switch (args.app_action) {
         .help => try stdout.writeAll(
-            \\usage: zap app <search|install|list|info|update|remove|sync|doctor> [args...]
+            \\usage: zap app <search|install|list|info|run|update|remove|sync|doctor> [args...]
             \\
         ),
         .sync => {
@@ -1258,7 +1603,9 @@ fn runApp(
             }
             for (hits) |it| {
                 const src = it.github_repo orelse (it.download_url orelse "");
-                try stdout.print("appimage/{s} ({s})\n    {s}\n", .{ it.name, src, it.description });
+                try stdout.print("{s}appimage/{s}{s}{s} {s}({s}){s}\n    {s}\n", .{
+                    pal.magenta, pal.bold, it.name, pal.reset, pal.cyan, src, pal.reset, it.description,
+                });
             }
         },
         .install => {
@@ -1267,10 +1614,15 @@ fn runApp(
                 try AppImage.install(allocator, io, environ_map, cfg, src, stderr);
             }
         },
-        .list => try AppImage.list(allocator, io, cfg, stdout),
+        .list => try AppImage.listFormatted(allocator, io, cfg, args.quiet, args.json, pal, stdout),
         .info => {
             if (args.pkgs.items.len == 0) return error.MissingAppImageId;
             try AppImage.info(allocator, io, cfg, args.pkgs.items[0], stdout);
+        },
+        .run => {
+            if (args.pkgs.items.len == 0) return error.MissingAppImageId;
+            const rc = try AppImage.run(allocator, io, environ_map, cfg, args.pkgs.items[0], args.pkgs.items[1..]);
+            if (rc != 0) return error.NonzeroStatus;
         },
         .update => {
             const target: ?[]const u8 = if (args.pkgs.items.len > 0) args.pkgs.items[0] else null;
@@ -1393,11 +1745,15 @@ fn printCaughtError(stderr: *Io.Writer, err: anyerror) !void {
     }
 }
 
-test "parseSelection handles single numbers, ranges, reversed ranges, and ^exclusions" {
+test "parseSelection handles single numbers, ranges, exclusions, and all" {
     const testing = std.testing;
     const sel = try parseSelection(testing.allocator, "1-4 ^2 6 3", 8);
     defer testing.allocator.free(sel);
     try testing.expectEqualSlices(usize, &.{ 1, 3, 4, 6 }, sel);
+
+    const sel_all = try parseSelection(testing.allocator, "all ^2", 4);
+    defer testing.allocator.free(sel_all);
+    try testing.expectEqualSlices(usize, &.{ 1, 3, 4 }, sel_all);
 }
 
 test "TargetSpec splits repo/pkg and aur/pkg while preserving URLs and AppImage targets" {
@@ -1444,5 +1800,5 @@ test "CLI reports operational failures with a nonzero exit status" {
     defer testing.allocator.free(help.stdout);
     defer testing.allocator.free(help.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, help.term);
-    try testing.expect(mem.indexOf(u8, help.stdout, "usage: zap") != null);
+    try testing.expect(mem.indexOf(u8, help.stdout, "zap — All-in-One") != null);
 }

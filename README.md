@@ -115,32 +115,41 @@ systemctl --user enable --now zap-index-sync.timer
 
 ```sh
 zap                             # Full upgrade: official repos + AUR + managed AppImages
-zap neovim                      # Interactive bottom-up search & install (supports `1-3 ^2`)
+zap neovim                      # Interactive bottom-up search & install (`1-3 ^2`, `all`)
+zap browse [--repo|--aur]       # Live fzf TUI browser with instant `zap -Si` preview pane
 zap -S ripgrep bat              # Install from official repos or AUR automatically
 zap -S extra/ripgrep aur/yay    # Explicit repo/pkg or aur/pkg targeting
-zap -Ss screen recorder         # Instant multi-word AND search (--repo | --aur | --appimage)
-zap -Si aur/paru-bin            # Detailed package metadata (repo, AUR, or AppImage)
-zap -Sp spotify                 # Dry-run dependency resolution plan
-zap -Syu / zap -Syua            # System + AUR + AppImage upgrade (--devel | --nodevel)
-zap -Sua                        # Upgrade AUR packages only
+zap -Ss screen recorder         # Instant multi-word SIMD search with inline match highlighting
+zap -Ss --sort=votes --limit=10 zig  # Sort by relevance|votes|pop|name|recent, cap count
+zap -Ss --json ripgrep          # Machine-readable JSON (also on -Qu/-Qua/-Qur, app list, stats)
+zap -Si aur/paru-bin            # Full metadata: deps, provides, licenses, dates & OOD/orphan status
+zap -Sp spotify                 # Recursive color-coded dependency tree
+zap -Syu --dry-run              # Grouped upgrade preview with [CORE] reboot advisory
+zap -Sua                        # Upgrade AUR packages only (--devel | --nodevel)
 zap -Qu / zap -Qua / zap -Qur   # List all / AUR-only / repo-only pending updates (Waybar-safe exit codes)
-zap -Yc                         # Remove unneeded orphaned dependencies (like `yay -Yc`)
-zap -Sc / zap -Scc              # Clean pacman and zap caches
-zap -G yay / zap -Gp yay        # Download AUR snapshot tarball or print PKGBUILD to stdout
+zap -Qma                        # Audit foreign pkgs (AUR-tracked vs local non-AUR, OOD, orphan)
+zap -Bi [dir]                   # Build & install local PKGBUILD with scoped fast overlay
+zap -G yay / zap -Gp yay        # Download snapshot or print PKGBUILD (auto-bat syntax highlight)
+zap -Gw yay / zap open yay      # Open AUR package page in default browser
+zap -Yc / -Sc / -Scc            # Remove orphans / clean pacman and zap caches
+zap stats (-Ps)                 # System package dashboard & Top 10 largest packages
+zap doctor                      # Full health audit (repos, indexes, tmpfs, FUSE, tools, timer)
+zap config                      # Show effective merged pacman/paru/zap configuration
 zap -Rns <pkg> / zap -Qm        # Transparent pacman passthrough
 ```
 
 ### Built-In AppImage Package Manager
 
 ```sh
-zap app doctor                              # Verify FUSE2/FUSE3, ~/.local/bin PATH & unsquashfs
+zap app doctor                              # Verify FUSE2/FUSE3, ~/.local/bin PATH & broken links
 zap app sync                                # Cache AppImageHub catalog (ETag conditional)
 zap app search obsidian                     # Search cached AppImageHub catalog
 zap app install gh:obsidianmd/obsidian-releases   # Install latest x86_64 AppImage from GitHub Releases
 zap app install ./MyApp.AppImage            # Install & integrate local AppImage file
 zap -S gh:owner/repo                        # Works directly from `-S` too!
-zap app list                                # List managed AppImages, versions, sizes & sources
+zap app list [--json | -q]                  # Aligned table of managed AppImages + total size
 zap app info obsidian-releases              # Show SHA-256, paths & embedded ELF .upd_info
+zap app run obsidian-releases [args...]     # Launch managed AppImage directly
 zap app update                              # Check GitHub ETag / ELF .upd_info & update all
 zap app remove obsidian-releases            # Cleanly remove binary, symlink, .desktop & icon
 ```
