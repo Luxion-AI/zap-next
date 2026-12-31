@@ -1,4 +1,4 @@
-# Fish shell completions for zap (zap-next v0.2.0: pacman + AUR + AppImage)
+# Fish shell completions for zap (zap-next v0.4.0: pacman + AUR + AppImage)
 
 function __zap_installed_pkgs
     pacman -Qq 2>/dev/null
@@ -38,6 +38,9 @@ complete -c zap -n __zap_needs_cmd -a "stats" -d "Package dashboard & Top 10 lar
 complete -c zap -n __zap_needs_cmd -a "doctor" -d "Check repos, mmap indexes, tmpfs, FUSE & timer health"
 complete -c zap -n __zap_needs_cmd -a "config" -d "Show effective pacman/paru/zap configuration"
 complete -c zap -n __zap_needs_cmd -a "open" -d "Open package AUR page in default browser"
+complete -c zap -n __zap_needs_cmd -a "news" -d "Show Arch Linux News & manual intervention alerts"
+complete -c zap -n __zap_needs_cmd -a "downgrade" -d "Rollback package from local pacman/zap caches"
+complete -c zap -n __zap_needs_cmd -a "audit" -d "Check installed packages vs Arch CVE tracker"
 
 # Pacman/AUR operations
 complete -c zap -n __zap_needs_cmd -s S -d "Install packages from official repos, AUR, or AppImage"
@@ -84,6 +87,9 @@ complete -c zap -l no-fast-pkg -d "Keep default PKGEXT compression"
 complete -c zap -l ccache -d "Enable ccache during makepkg builds"
 complete -c zap -l sccache -d "Enable sccache RUSTC_WRAPPER during builds"
 complete -c zap -l mold -d "Link with mold during makepkg builds"
+complete -c zap -l chroot -d "Build local PKGBUILD in clean chroot (makechrootpkg)"
+complete -c zap -l all -d "Show all news items including already read"
+complete -c zap -l mark-read -d "Mark current Arch News items as read"
 complete -c zap -l needed -d "Do not reinstall up-to-date targets"
 complete -c zap -l noconfirm -d "Skip standard pacman confirmation prompts"
 complete -c zap -l clean -d "Remove unneeded orphaned dependencies"
@@ -96,11 +102,12 @@ complete -c zap -n __zap_app_needs_sub -a "list" -d "List managed AppImages (tab
 complete -c zap -n __zap_app_needs_sub -a "info" -d "Show managed AppImage metadata"
 complete -c zap -n __zap_app_needs_sub -a "run" -d "Launch managed AppImage directly"
 complete -c zap -n __zap_app_needs_sub -a "update" -d "Update managed AppImages"
+complete -c zap -n __zap_app_needs_sub -a "rollback" -d "Swap AppImage back to previous .bak version"
 complete -c zap -n __zap_app_needs_sub -a "remove" -d "Uninstall managed AppImage & desktop integration"
 complete -c zap -n __zap_app_needs_sub -a "sync" -d "Refresh cached AppImageHub feed.json"
 complete -c zap -n __zap_app_needs_sub -a "doctor" -d "Check FUSE2/FUSE3, PATH & unsquashfs readiness"
 
-complete -c zap -n "__zap_using_app; and __fish_seen_subcommand_from info run remove update" -a "(__zap_appimages)"
+complete -c zap -n "__zap_using_app; and __fish_seen_subcommand_from info run remove update rollback" -a "(__zap_appimages)"
 complete -c zap -n "__zap_using_app; and __fish_seen_subcommand_from install" -F
 
 # Package name completions for pacman/AUR ops

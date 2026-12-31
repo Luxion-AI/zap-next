@@ -104,6 +104,12 @@ test ! -e "$XDG_DATA_HOME/zap/appimages/demoapp.AppImage.bak"
 # 8b. Downgrade JSON mode handles missing package cleanly
 "$ZAP" downgrade nonexistent-zap-test-pkg --json | grep -q '^\[\]$'
 
+# 8c. Help advertises v0.4.0 news, downgrade, audit, and rollback commands
+"$ZAP" --help | grep -q "zap audit"
+"$ZAP" --help | grep -q "zap news"
+"$ZAP" --help | grep -q "zap downgrade"
+"$ZAP" --help | grep -q "rollback"
+
 # 9. Path traversal rejection on -G
 if "$ZAP" -G "../etc/passwd" 2>/dev/null; then
     echo "FAIL: expected invalid package name rejection" >&2

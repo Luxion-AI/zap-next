@@ -15,6 +15,8 @@ const BuildOverlay = @import("BuildOverlay.zig");
 const AppImage = @import("AppImage.zig");
 const News = @import("News.zig");
 const Downgrade = @import("Downgrade.zig");
+const Audit = @import("Audit.zig");
+const SudoLoop = @import("SudoLoop.zig");
 const Pacman = @import("Pacman.zig");
 const Snapshot = @import("Pacman/Snapshot.zig");
 const Request = @import("Request.zig");
@@ -311,6 +313,18 @@ pub fn main(init: std.process.Init) !u8 {
             };
             defer cfg.deinit(allocator);
             exit_code = Downgrade.runDowngrade(allocator, io, init.environ_map, &cfg, args.pkgs.items[0], args.json, args.noconfirm, pal, stdout, stderr) catch |err| blk: {
+                try printCaughtError(stderr, err);
+                break :blk 1;
+            };
+        },
+        .audit => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            exit_code = Audit.runAudit(allocator, io, &cfg, args.refresh_index, args.json, args.quiet, pal, stdout) catch |err| blk: {
                 try printCaughtError(stderr, err);
                 break :blk 1;
             };
@@ -1643,6 +1657,10 @@ fn runAurInstallOrUpdate(
             try stderr.flush();
         }
     }
+
+    var sudo_loop = SudoLoop.start(io, environ_map, cfg.sudoProgram());
+    sudo_loop.begin();
+    defer sudo_loop.stop();
 
     try pacman.installOrUpdate(pkg_list);
 }

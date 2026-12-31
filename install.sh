@@ -69,7 +69,8 @@ mkdir -p \
     "$CFG_DIR/systemd/user" \
     "$DATA_DIR/zsh/site-functions" \
     "$DATA_DIR/bash-completion/completions" \
-    "$DATA_DIR/applications"
+    "$DATA_DIR/applications" \
+    "$DATA_DIR/man/man1"
 
 rm -f "$BIN_DIR/.zap.new"
 install -Dm755 "$BIN_SRC" "$BIN_DIR/.zap.new"
@@ -80,6 +81,7 @@ install -Dm644 "$ROOT/completions/_zap" "$DATA_DIR/zsh/site-functions/_zap"
 install -Dm644 "$ROOT/completions/zap.bash" "$DATA_DIR/bash-completion/completions/zap"
 install -Dm644 "$ROOT/packaging/desktop/zap-appimage-installer.desktop" "$DATA_DIR/applications/zap-appimage-installer.desktop"
 install -Dm644 "$ROOT/packaging/desktop/zap-packages.desktop" "$DATA_DIR/applications/zap-packages.desktop"
+install -Dm644 "$ROOT/docs/zap.1" "$DATA_DIR/man/man1/zap.1"
 sed "s|%h/.local/bin/zap|$BIN_DIR/zap|g" "$ROOT/packaging/systemd/zap-index-sync.service" > "$CFG_DIR/systemd/user/zap-index-sync.service"
 install -Dm644 "$ROOT/packaging/systemd/zap-index-sync.timer" "$CFG_DIR/systemd/user/zap-index-sync.timer"
 
@@ -106,7 +108,8 @@ if [ "$SYSTEM_WIDE" -eq 1 ]; then
         mv -f /usr/local/bin/.zap.new /usr/local/bin/zap &&
         install -Dm644 '$ROOT/completions/zap.fish' /usr/share/fish/vendor_completions.d/zap.fish &&
         install -Dm644 '$ROOT/completions/_zap' /usr/share/zsh/site-functions/_zap &&
-        install -Dm644 '$ROOT/completions/zap.bash' /usr/share/bash-completion/completions/zap
+        install -Dm644 '$ROOT/completions/zap.bash' /usr/share/bash-completion/completions/zap &&
+        install -Dm644 '$ROOT/docs/zap.1' /usr/local/share/man/man1/zap.1
     "
 fi
 

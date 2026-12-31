@@ -1,0 +1,39 @@
+# Maintainer: Luxion-AI <acpluxion@gmail.com>
+# AUR binary release template for zap-next-bin (update pkgver and sha256sums per GitHub Release).
+pkgname=zap-next-bin
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Ultra-fast all-in-one Arch Linux package manager (pacman + AUR + AppImage) written in Zig"
+arch=('x86_64')
+url="https://github.com/Luxion-AI/zap-next"
+license=('MIT')
+depends=('pacman' 'curl' 'zlib' 'git')
+optdepends=(
+    'fuse2: Run legacy Type 2 AppImages'
+    'fuse3: Run modern FUSE3 AppImages'
+    'squashfs-tools: Zero-execution AppImage .desktop & icon extraction via unsquashfs'
+    'zsync: Delta updates for AppImages'
+    'fzf: Interactive zap browse TUI and downgrade selector'
+    'bat: Syntax-highlighted PKGBUILD review (-Gp)'
+    'devtools: Clean chroot AUR builds (--chroot)'
+    'ccache: Opt-in C/C++ rebuild acceleration (--ccache)'
+    'sccache: Opt-in Rust rebuild acceleration (--sccache)'
+    'mold: Opt-in ultra-fast linker (--mold)'
+)
+provides=('zap' 'zap-next')
+conflicts=('zap' 'zap-next')
+source=("zap-next-v${pkgver}-x86_64.tar.gz::https://github.com/Luxion-AI/zap-next/releases/download/v${pkgver}/zap-next-v${pkgver}-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    install -Dm755 "zap" "$pkgdir/usr/bin/zap"
+    install -Dm644 "completions/zap.fish" "$pkgdir/usr/share/fish/vendor_completions.d/zap.fish"
+    install -Dm644 "completions/_zap" "$pkgdir/usr/share/zsh/site-functions/_zap"
+    install -Dm644 "completions/zap.bash" "$pkgdir/usr/share/bash-completion/completions/zap"
+    install -Dm644 "docs/zap.1" "$pkgdir/usr/share/man/man1/zap.1"
+    install -Dm644 "packaging/systemd/zap-index-sync.service" "$pkgdir/usr/lib/systemd/user/zap-index-sync.service"
+    install -Dm644 "packaging/systemd/zap-index-sync.timer" "$pkgdir/usr/lib/systemd/user/zap-index-sync.timer"
+    install -Dm644 "packaging/desktop/zap-appimage-installer.desktop" "$pkgdir/usr/share/applications/zap-appimage-installer.desktop"
+    install -Dm644 "packaging/desktop/zap-packages.desktop" "$pkgdir/usr/share/applications/zap-packages.desktop"
+    install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

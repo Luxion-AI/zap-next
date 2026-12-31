@@ -23,6 +23,7 @@ no_fast_pkg: bool = false,
 use_ccache: bool = false,
 use_sccache: bool = false,
 use_mold: bool = false,
+use_chroot: bool = false,
 devel_override: ?bool = null,
 noconfirm: bool = false,
 needed: bool = false,
@@ -57,6 +58,7 @@ pub const Action = enum {
     open_pkg, // zap open / -Gw <pkg>
     news, // zap news [--all] [--mark-read] [--json]
     downgrade, // zap downgrade <pkg> [--json]
+    audit, // zap audit [--refresh-index] [--json] [-q]
     stats, // zap stats / -Ps
     doctor, // zap doctor
     show_config, // zap config
@@ -232,6 +234,19 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
         }
         return;
     }
+    if (mem.eql(u8, first, "audit") or mem.eql(u8, first, "cve")) {
+        self.action = .audit;
+        for (argv[1..]) |a| {
+            if (mem.eql(u8, a, "--json")) {
+                self.json = true;
+            } else if (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet")) {
+                self.quiet = true;
+            } else if (mem.eql(u8, a, "--refresh") or mem.eql(u8, a, "--refresh-index")) {
+                self.refresh_index = true;
+            }
+        }
+        return;
+    }
 
     var i: usize = 0;
     var after_dashdash = false;
@@ -279,6 +294,8 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
                 self.use_sccache = true;
             } else if (mem.eql(u8, a, "--mold")) {
                 self.use_mold = true;
+            } else if (mem.eql(u8, a, "--chroot")) {
+                self.use_chroot = true;
             } else if (mem.eql(u8, a, "--noconfirm")) {
                 self.noconfirm = true;
             } else if (mem.eql(u8, a, "--needed")) {

@@ -1,0 +1,123 @@
+.TH ZAP 1 "2026-12-31" "zap 0.4.0" "User Commands"
+.SH NAME
+zap \- ultra-fast all-in-one Arch Linux package manager (pacman + AUR + AppImage)
+.SH SYNOPSIS
+.B zap
+.RI [ OPERATION ]
+.RI [ OPTIONS ]
+.RI [ TARGETS... ]
+.SH DESCRIPTION
+.B zap
+is a Zig-native Arch Linux package manager unifying official repositories
+(via \fBlibalpm\fR), the Arch User Repository (AUR), and user-local AppImage
+management in a single binary with dual memory-mapped binary indexes, SIMD
+search, stale-while-revalidate background sync, and zero-execution AppImage
+inspection.
+.SH OPERATIONS
+.TP
+.B zap
+Upgrade official repositories, AUR packages, and managed AppImages.
+.TP
+.B zap \fIquery...\fR
+Interactive bottom-up search and install menu across repos, AUR, and AppImageHub.
+.TP
+.B zap browse [--repo|--aur]
+Launch interactive \fBfzf\fR TUI browser over official and AUR catalogs with live \fBzap -Si\fR preview.
+.TP
+.B zap -S \fIpkg|repo/pkg|aur/pkg|gh:o/r|URL|file.AppImage\fR
+Install packages from official repos, AUR, GitHub Releases, URLs, or local AppImages.
+.TP
+.B zap -Ss \fIwords...\fR
+Multi-word SIMD search with inline match highlighting.
+.TP
+.B zap -Si \fIpkg\fR
+Show full metadata, dependencies, licenses, dates, and installed status.
+.TP
+.B zap -Sp \fIpkg\fR
+Display recursive color-coded dependency tree.
+.TP
+.B zap -Syu [--dry-run]
+Perform full upgrade or grouped preview with \fB[CORE]\fR reboot advisory and pending AppImages.
+.TP
+.B zap -Qu / -Qua / -Qur
+List all, AUR-only, or official-only pending updates.
+.TP
+.B zap -Qma / -Qmv
+Audit foreign packages separating AUR-tracked vs local-only packages, flagging out-of-date and orphaned entries.
+.TP
+.B zap -Bi [dir] [--chroot]
+Build and install a local PKGBUILD directory using zap's scoped overlay (or \fBmakechrootpkg\fR with \fB--chroot\fR).
+.TP
+.B zap -G / -Gp / -Gw \fIpkg\fR
+Download AUR snapshot, print PKGBUILD (syntax highlighted via \fBbat\fR), or open AUR page in browser.
+.TP
+.B zap downgrade \fIpkg\fR [--json]
+Interactively downgrade or roll back a package from \fB/var/cache/pacman/pkg\fR or \fB~/.zap/.build\fR.
+.TP
+.B zap news [--all] [--mark-read] [--json]
+Display Arch Linux News RSS announcements with manual-intervention highlighting.
+.TP
+.B zap audit [--refresh-index] [--json] [-q]
+Cross-reference installed packages against the Arch Linux Security Tracker (\fBsecurity.archlinux.org\fR).
+.TP
+.B zap stats (-Ps) [--json]
+Show installed package telemetry, index/build cache footprint, live tmpfs/PKGEXT status, and Top 10 largest packages.
+.TP
+.B zap doctor
+Audit repositories, mmap indexes, systemd timer, helpers, tmpfs cleanliness, FUSE2/FUSE3, and managed AppImages.
+.TP
+.B zap config
+Print effective merged configuration from \fBpacman.conf\fR, \fBparu.conf\fR, and \fBzap.conf\fR.
+.TP
+.B zap -Yc / -Sc / -Scc
+Remove orphaned dependencies or clean package, download, and \fB/tmp/zap-build\fR caches.
+.SH APPIMAGE COMMANDS
+.TP
+.B zap app sync | search \fIquery\fR
+Refresh or query the cached AppImageHub catalog.
+.TP
+.B zap app install \fIsrc\fR
+Install a local \fB.AppImage\fR (streaming copy), HTTPS URL, \fBgh:owner/repo\fR (with SHA-256 & \fBzsync\fR delta support), or Hub name.
+.TP
+.B zap app list [--json|-q] | info \fIid\fR | run \fIid\fR [args...]
+List, inspect, or execute managed AppImages.
+.TP
+.B zap app update [id] | rollback \fIid\fR | remove \fIid\fR
+Update managed AppImages (preserving \fB.AppImage.bak\fR), swap back to previous version, or cleanly uninstall.
+.SH OPTIONS
+.TP
+.B -a, --aur, --repo, --appimage
+Filter source repositories.
+.TP
+.B --sort=\fIrel|votes|pop|name|recent\fR, -n, --limit=\fIN\fR
+Control AUR search ordering and result cap.
+.TP
+.B -q, --quiet, --json, --dry-run, --raw, --timings
+Output formatting and timing controls.
+.TP
+.B --chroot, --ccache, --sccache, --mold, --no-tmpfs, --no-fast-pkg
+Build tuning and clean-chroot overrides.
+.TP
+.B --devel, --nodevel, --needed, --noconfirm, --refresh-index
+Upgrade and sync behavior modifiers.
+.SH FILES
+.TP
+.I ~/.config/zap/zap.conf
+User configuration overrides.
+.TP
+.I ~/.cache/zap/
+mmap indexes (\fBalpm.idx\fR, \fBaur.idx\fR), \fBmakepkg.zap.conf\fR overlay, news & security caches.
+.TP
+.I ~/.zap/
+AUR source snapshots and build directories (with legacy \fBparu\fR/\fByay\fR diff baseline import).
+.TP
+.I ~/.local/share/zap/appimages/
+Managed AppImage binaries and \fB.bak\fR rollback points.
+.SH SEE ALSO
+.BR pacman (8),
+.BR makepkg (8),
+.BR makechrootpkg (1)
+.SH AUTHOR
+Maintained by Luxion-AI. Forked under MIT License from \fBhspak/zur\fR (Hong Shick Pak).
+.br
+https://github.com/Luxion-AI/zap-next

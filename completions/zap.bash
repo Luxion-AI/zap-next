@@ -1,4 +1,4 @@
-# Bash completion for zap (zap-next v0.2.0)
+# Bash completion for zap (zap-next v0.4.0)
 
 _zap_completions() {
     local cur first
@@ -6,7 +6,7 @@ _zap_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     first="${COMP_WORDS[1]:-}"
 
-    local opts="app browse stats doctor config open -S -Ss -Si -Sp -Syu -Syua -Sua -Qu -Qua -Qur -Qma -Bi -Ps -Yc -Sc -Scc -G -Gp -Gw -Rns -Qm -Qs -Qi --help --version --aur --repo --appimage --quiet --json --dry-run --raw --sort= --limit= --devel --nodevel --refresh-index --no-tmpfs --no-fast-pkg --ccache --sccache --mold --needed --noconfirm --clean --timings"
+    local opts="app browse stats doctor config open news downgrade audit -S -Ss -Si -Sp -Syu -Syua -Sua -Qu -Qua -Qur -Qma -Bi -Ps -Yc -Sc -Scc -G -Gp -Gw -Rns -Qm -Qs -Qi --help --version --aur --repo --appimage --quiet --json --dry-run --raw --sort= --limit= --devel --nodevel --refresh-index --no-tmpfs --no-fast-pkg --chroot --ccache --sccache --mold --needed --noconfirm --clean --timings --all --mark-read"
 
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
@@ -15,7 +15,7 @@ _zap_completions() {
 
     if [[ "$first" == "app" || "$first" == "appimage" ]]; then
         if [[ $COMP_CWORD -eq 2 ]]; then
-            COMPREPLY=( $(compgen -W "search install list info run update remove sync doctor" -- "$cur") )
+            COMPREPLY=( $(compgen -W "search install list info run update rollback remove sync doctor" -- "$cur") )
             return 0
         fi
         COMPREPLY=( $(compgen -f -- "$cur") )

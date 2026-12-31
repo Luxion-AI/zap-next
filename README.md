@@ -20,7 +20,7 @@ Engineered with **dual memory-mapped binary indexes (`mmap`)**, **256-bit SIMD `
 
 Most AUR helpers (`paru`, `yay`) are already fast at CPU parsing—their real wall-clock latency comes from **network RPC round-trips on every search**, **gunzipping `/var/lib/pacman/sync/*.db` tarballs on every invocation (~170 ms)**, and **`zstd -9` recompression during local `makepkg` builds**.
 
-`zap-next` eliminates all three bottlenecks in a **1.9 MiB stripped native binary**:
+`zap-next` eliminates all three bottlenecks in a **~2.4 MiB stripped native binary**:
 
 1. **Dual `mmap` Binary Indexes (`0.08 ms` startup):**
    - `alpm.idx`: stat-fingerprinted over `/var/lib/pacman/local`, `/var/log/pacman.log`, and every configured repo in `/etc/pacman.conf` (`cachyos*`, `core`, `extra`, `multilib`). Automatically invalidates the instant *any* `pacman`, `paru`, `yay`, or `zap` transaction runs.
@@ -96,7 +96,8 @@ What `./install.sh --system` sets up:
 - `~/.local/bin/zap` & `/usr/local/bin/zap` *(elevated cleanly via graphical Polkit `pkexec` or `sudo`)*
 - Shell completions for **Fish**, **Zsh**, and **Bash** *(both user and `/usr/share`)*
 - Default configuration at `~/.config/zap/zap.conf`
-- File-manager `.AppImage` handler (`zap-appimage-installer.desktop`)
+- File-manager `.AppImage` handler (`zap-appimage-installer.desktop`) and app-launcher shortcut **`Zap Packages`** (`zap-packages.desktop`, distinct from OWASP ZAP)
+- `man zap` manual page (`~/.local/share/man/man1/zap.1` & `/usr/local/share/man/man1/zap.1`)
 - Hourly idle-priority `systemd --user` background timer (`zap-index-sync.timer`)
 
 ### Option 2: Native Arch Package (`PKGBUILD`)
@@ -128,7 +129,10 @@ zap -Syu --dry-run              # Grouped upgrade preview with [CORE] reboot adv
 zap -Sua                        # Upgrade AUR packages only (--devel | --nodevel)
 zap -Qu / zap -Qua / zap -Qur   # List all / AUR-only / repo-only pending updates (Waybar-safe exit codes)
 zap -Qma                        # Audit foreign pkgs (AUR-tracked vs local non-AUR, OOD, orphan)
-zap -Bi [dir]                   # Build & install local PKGBUILD with scoped fast overlay
+zap -Bi [dir] [--chroot]        # Build local PKGBUILD (scoped overlay or clean makechrootpkg)
+zap downgrade <pkg> [--json]    # Interactive rollback from /var/cache/pacman/pkg & ~/.zap/.build
+zap news [--all|--mark-read]    # Arch Linux News RSS alerts (auto-checked before -Syu)
+zap audit [--json|-q]           # Cross-check installed pkgs vs security.archlinux.org CVEs
 zap -G yay / zap -Gp yay        # Download snapshot or print PKGBUILD (auto-bat syntax highlight)
 zap -Gw yay / zap open yay      # Open AUR package page in default browser
 zap -Yc / -Sc / -Scc            # Remove orphans / clean pacman and zap caches
@@ -145,13 +149,14 @@ zap app doctor                              # Verify FUSE2/FUSE3, ~/.local/bin P
 zap app sync                                # Cache AppImageHub catalog (ETag conditional)
 zap app search obsidian                     # Search cached AppImageHub catalog
 zap app install gh:obsidianmd/obsidian-releases   # Install latest x86_64 AppImage from GitHub Releases
-zap app install ./MyApp.AppImage            # Install & integrate local AppImage file
-zap -S gh:owner/repo                        # Works directly from `-S` too!
+zap app install ./MyApp.AppImage            # Streaming copy + desktop integration (low RAM)
+zap -S gh:owner/repo                        # Works directly from `-S` too! (SHA-256 + zsync delta)
 zap app list [--json | -q]                  # Aligned table of managed AppImages + total size
-zap app info obsidian-releases              # Show SHA-256, paths & embedded ELF .upd_info
+zap app info obsidian-releases              # Show SHA-256, backup version & ELF .upd_info
 zap app run obsidian-releases [args...]     # Launch managed AppImage directly
-zap app update                              # Check GitHub ETag / ELF .upd_info & update all
-zap app remove obsidian-releases            # Cleanly remove binary, symlink, .desktop & icon
+zap app update                              # Check GitHub ETag / ELF .upd_info, zsync delta & SHA-256
+zap app rollback obsidian-releases          # Atomically swap back to previous .AppImage.bak
+zap app remove obsidian-releases            # Cleanly remove binary, backup, symlink, .desktop & icon
 ```
 
 ---
@@ -184,6 +189,7 @@ SudoBin = sudo             # Privilege helper (sudo or doas)
 - **Top Bar Updates Engine (`wibud`):** Uses `zap -Qua` (`26 ms`) and `zap -Qur` fallback for instant, zero-root update telemetry.
 - **2.5D Omni-Search Launcher (`Mod+Space`):**
   - Type `zap:<query>` or `pkg:<query>` to launch `zap`'s interactive Official + AUR + AppImage installer directly in Alacritty.
+  - Type `app:<query>` (or empty `app:`) to search AppImageHub or list managed AppImages via `zap app`.
   - Type `aur:<query>` to search AUR packages on the web, `> updates` to open the Updates popup, or `> upgrade` to run a full system upgrade.
 - **One-Click System Upgrade (`wibu-setup upgrade-system`):** Automatically selects `zap -Syu` with core-package reboot advisories and desktop toast notifications.
 - **Graphical Polkit Integration:** Works seamlessly with Wibu-Shell's built-in SekaiPop Polkit AuthenticationAgent for `--system` installs.

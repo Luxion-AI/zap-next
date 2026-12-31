@@ -15,6 +15,8 @@ const AlpmCache = @import("AlpmCache.zig");
 const AurIndex = @import("AurIndex.zig");
 const BuildOverlay = @import("BuildOverlay.zig");
 const AppImage = @import("AppImage.zig");
+const Audit = @import("Audit.zig");
+const SudoLoop = @import("SudoLoop.zig");
 const ui = @import("ui.zig");
 
 pub fn printHelp(w: *Io.Writer, pal: ui.Palette, version: []const u8) !void {
@@ -37,6 +39,7 @@ pub fn printHelp(w: *Io.Writer, pal: ui.Palette, version: []const u8) !void {
     try w.print("  {s}zap -G / -Gp / -Gw <pkg>{s}        Snapshot / bat PKGBUILD / open AUR URL\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap downgrade <pkg>{s}             Rollback pkg from local pacman/zap cache\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap news [--all|--mark-read]{s}    Arch Linux news & intervention alerts\n", .{ pal.mint, pal.reset });
+    try w.print("  {s}zap audit [--json|-q]{s}           Check installed pkgs vs Arch CVE tracker\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap -Yc / -Sc / -Scc{s}            Remove orphans / clean package & zap caches\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap -R / -Q / -F / -U ...{s}       Transparent pacman passthrough\n", .{ pal.mint, pal.reset });
 
@@ -56,7 +59,7 @@ pub fn printHelp(w: *Io.Writer, pal: ui.Palette, version: []const u8) !void {
     try w.print("  {s}-a/--aur  --repo  --appimage{s}    Filter source\n", .{ pal.dim, pal.reset });
     try w.print("  {s}--sort=<rel|votes|pop|name|recent>  --limit=<N>  -q/--quiet  --json{s}\n", .{ pal.dim, pal.reset });
     try w.print("  {s}--devel / --nodevel  --needed  --noconfirm  --dry-run  --raw  --timings{s}\n", .{ pal.dim, pal.reset });
-    try w.print("  {s}--refresh-index  --no-tmpfs  --no-fast-pkg  --ccache  --sccache  --mold{s}\n\n", .{ pal.dim, pal.reset });
+    try w.print("  {s}--refresh-index  --no-tmpfs  --no-fast-pkg  --chroot  --ccache  --sccache  --mold{s}\n\n", .{ pal.dim, pal.reset });
 }
 
 fn dirSizeBytes(allocator: Allocator, io: Io, path: []const u8) u64 {
@@ -297,6 +300,14 @@ pub fn runDoctor(
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "ccache")) .ok else .opt, "ccache", if (cfg.use_ccache) "enabled" else "installed (opt-in via --ccache)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "sccache")) .ok else .opt, "sccache", if (cfg.use_sccache) "enabled" else "installed (opt-in via --sccache)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "mold")) .ok else .opt, "mold", if (cfg.use_mold) "enabled" else "installed (opt-in via --mold)");
+    try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "makechrootpkg")) .ok else .opt, "makechrootpkg", "clean chroot builds (--chroot; pkg: devtools)");
+    if (Audit.cachedSummary(allocator, io, cfg)) |cve_n| {
+        var abuf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&abuf, "{d} advisory match(es) (cached — run `zap audit`)", .{cve_n}) catch "";
+        try ui.statusRow(stdout, pal, if (cve_n == 0) .ok else .warn, "Security Tracker", msg);
+    } else {
+        try ui.statusRow(stdout, pal, .opt, "Security Tracker", "not cached yet (run `zap audit`)");
+    }
 
     try ui.section(stdout, pal, "AppImage Runtime");
     const path_env = environ_map.get("PATH") orelse "";
@@ -483,6 +494,42 @@ pub fn runBuildLocal(
     const label = if (mem.eql(u8, base_name, ".") or base_name.len == 0) "local-pkg" else base_name;
     var overlay = BuildOverlay.writeOverlay(allocator, io, cfg, label) catch null;
     defer if (overlay) |*ov| ov.deinit(allocator);
+
+    var sudo_loop = SudoLoop.start(io, environ_map, cfg.sudoProgram());
+    sudo_loop.begin();
+    defer sudo_loop.stop();
+
+    if (args.use_chroot) {
+        if (!hasInPath(allocator, io, environ_map, "makechrootpkg")) {
+            try stderr.writeAll("zap: --chroot requires `makechrootpkg` (`sudo pacman -S devtools`).\n");
+            return 1;
+        }
+        const chroot_root = environ_map.get("CHROOT") orelse "/var/lib/archbuild/extra-x86_64";
+        const chroot_marker = try Dir.path.join(allocator, &.{ chroot_root, "root" });
+        defer allocator.free(chroot_marker);
+        Dir.accessAbsolute(io, chroot_marker, .{}) catch {
+            try stderr.print(
+                "zap: chroot root not found at '{s}'. Create it with:\n  sudo mkdir -p '{s}' && sudo mkarchroot '{s}/root' base-devel\n",
+                .{ chroot_marker, chroot_root, chroot_root },
+            );
+            return 1;
+        };
+        try stderr.print("{s}::{s} Building in clean chroot ({s}) via makechrootpkg...\n", .{ pal.blue, pal.reset, chroot_root });
+        try stderr.flush();
+        var c_child = try std.process.spawn(io, .{
+            .argv = &.{ "makechrootpkg", "-c", "-r", chroot_root },
+            .cwd = .{ .path = dir },
+            .environ_map = environ_map,
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
+        const c_term = try c_child.wait(io);
+        return switch (c_term) {
+            .exited => |code| code,
+            else => 1,
+        };
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
