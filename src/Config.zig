@@ -21,8 +21,13 @@ appimage_upgrade: bool = true, // Include managed AppImages in `zap` / `zap -Syu
 cache_ttl_secs: i64 = 3600, // Stale-while-revalidate background refresh interval (1h)
 max_concurrent_fetches: usize = 6,
 sudo_bin: ?[]const u8 = null,
+sudo_loop: bool = false,
+db_path: ?[]const u8 = null,
+log_file: ?[]const u8 = null,
 skill_index_url: ?[]const u8 = null,
 skill_targets: ?[]const u8 = null,
+skill_public_key: ?[]const u8 = null,
+require_skill_sig: bool = false,
 blacklist_disk_build: std.ArrayList([]const u8) = .empty,
 
 // Parsed from /etc/pacman.conf (falls back to Arch defaults if unavailable).
@@ -106,8 +111,11 @@ pub fn init(allocator: Allocator, io: Io, environ_map: *const std.process.Enviro
 
 pub fn deinit(self: *Config, allocator: Allocator) void {
     if (self.sudo_bin) |s| allocator.free(s);
+    if (self.db_path) |s| allocator.free(s);
+    if (self.log_file) |s| allocator.free(s);
     if (self.skill_index_url) |s| allocator.free(s);
     if (self.skill_targets) |s| allocator.free(s);
+    if (self.skill_public_key) |s| allocator.free(s);
     for (self.blacklist_disk_build.items) |s| allocator.free(s);
     self.blacklist_disk_build.deinit(allocator);
     for (self.repos.items) |s| allocator.free(s);
@@ -159,6 +167,20 @@ pub fn sudoProgram(self: *const Config) []const u8 {
     return "sudo";
 }
 
+pub fn dbPath(self: *const Config) []const u8 {
+    if (self.db_path) |s| {
+        if (s.len > 0) return s;
+    }
+    return "/var/lib/pacman";
+}
+
+pub fn logFile(self: *const Config) []const u8 {
+    if (self.log_file) |s| {
+        if (s.len > 0) return s;
+    }
+    return "/var/log/pacman.log";
+}
+
 pub fn loadParuConf(self: *Config, allocator: Allocator, io: Io, path: []const u8) !void {
     const text = try Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024));
     defer allocator.free(text);
@@ -197,13 +219,15 @@ pub fn loadPacmanConf(self: *Config, allocator: Allocator, io: Io, path: []const
 }
 
 pub fn parsePacmanConf(self: *Config, allocator: Allocator, text: []const u8) !void {
+    var in_options = false;
     var lines = mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
         const line = mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         if (line[0] == '[' and line[line.len - 1] == ']') {
             const section = mem.trim(u8, line[1 .. line.len - 1], " \t");
-            if (section.len > 0 and !mem.eql(u8, section, "options")) {
+            in_options = mem.eql(u8, section, "options");
+            if (section.len > 0 and !in_options) {
                 var dup = false;
                 for (self.repos.items) |existing| {
                     if (mem.eql(u8, existing, section)) {
@@ -215,13 +239,21 @@ pub fn parsePacmanConf(self: *Config, allocator: Allocator, text: []const u8) !v
             }
             continue;
         }
-        if (mem.indexOfScalar(u8, line, '=')) |eq| {
-            const key = mem.trim(u8, line[0..eq], " \t");
-            const val = mem.trim(u8, line[eq + 1 ..], " \t");
-            if (mem.eql(u8, key, "IgnorePkg")) {
-                try appendWords(allocator, &self.ignore_pkg, val);
-            } else if (mem.eql(u8, key, "IgnoreGroup")) {
-                try appendWords(allocator, &self.ignore_group, val);
+        if (in_options) {
+            if (mem.indexOfScalar(u8, line, '=')) |eq| {
+                const key = mem.trim(u8, line[0..eq], " \t");
+                const val = mem.trim(u8, line[eq + 1 ..], " \t");
+                if (mem.eql(u8, key, "IgnorePkg")) {
+                    try appendWords(allocator, &self.ignore_pkg, val);
+                } else if (mem.eql(u8, key, "IgnoreGroup")) {
+                    try appendWords(allocator, &self.ignore_group, val);
+                } else if (mem.eql(u8, key, "DBPath") and val.len > 0) {
+                    if (self.db_path) |old| allocator.free(old);
+                    self.db_path = try allocator.dupe(u8, val);
+                } else if (mem.eql(u8, key, "LogFile") and val.len > 0) {
+                    if (self.log_file) |old| allocator.free(old);
+                    self.log_file = try allocator.dupe(u8, val);
+                }
             }
         }
     }
@@ -304,12 +336,19 @@ pub fn parseZapConf(self: *Config, allocator: Allocator, text: []const u8) !void
         } else if (mem.eql(u8, key, "SudoBin") and val.len > 0) {
             if (self.sudo_bin) |old| allocator.free(old);
             self.sudo_bin = try allocator.dupe(u8, val);
+        } else if (mem.eql(u8, key, "SudoLoop")) {
+            self.sudo_loop = parseBool(val, self.sudo_loop);
         } else if (mem.eql(u8, key, "SkillIndexUrl") and val.len > 0) {
             if (self.skill_index_url) |old| allocator.free(old);
             self.skill_index_url = try allocator.dupe(u8, val);
         } else if (mem.eql(u8, key, "SkillTargets") and val.len > 0) {
             if (self.skill_targets) |old| allocator.free(old);
             self.skill_targets = try allocator.dupe(u8, val);
+        } else if (mem.eql(u8, key, "SkillPublicKey") and val.len > 0) {
+            if (self.skill_public_key) |old| allocator.free(old);
+            self.skill_public_key = try allocator.dupe(u8, val);
+        } else if (mem.eql(u8, key, "RequireSkillSignature")) {
+            self.require_skill_sig = parseBool(val, self.require_skill_sig);
         } else if (mem.eql(u8, key, "DiskBuildPackages")) {
             try appendWords(allocator, &self.blacklist_disk_build, val);
         }

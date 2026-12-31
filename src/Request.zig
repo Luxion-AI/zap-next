@@ -3,11 +3,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const http = @import("http.zig");
 const log = std.log.scoped(.request);
 
 const Request = @This();
 
-client: std.http.Client,
+io: Io,
 allocator: Allocator,
 
 pub const HttpError = error{
@@ -22,19 +23,42 @@ pub const HttpError = error{
     HttpServiceUnavailable,
     HttpGatewayTimeout,
     HttpUnexpectedStatus,
+    ResponseTooLarge,
+    CurlFailed,
 };
 pub const Error = Allocator.Error || std.http.Client.FetchError || HttpError;
 
 const max_retries = 2;
 const retry_delays_ms = [max_retries]i64{ 100, 500 };
+const max_response_bytes: usize = 32 * 1024 * 1024;
+const request_timeout_secs: i64 = 30;
 
 const ClientFetcher = struct {
     fn fetch(
         _: ClientFetcher,
-        client: *std.http.Client,
+        req: *Request,
         options: std.http.Client.FetchOptions,
-    ) std.http.Client.FetchError!std.http.Client.FetchResult {
-        return client.fetch(options);
+    ) Error!std.http.Client.FetchResult {
+        var resp = http.get(req.allocator, options.location.url, .{
+            .user_agent = http.default_user_agent,
+            .timeout_secs = request_timeout_secs,
+            .max_bytes = max_response_bytes,
+            .allow_http = false,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ResponseTooLarge => return error.ResponseTooLarge,
+            error.Timeout => return error.Timeout,
+            error.HttpNotFound => return error.HttpNotFound,
+            else => return error.CurlFailed,
+        };
+        defer resp.deinit(req.allocator);
+        if (resp.meta.status < 100 or resp.meta.status > 599) {
+            return error.HttpUnexpectedStatus;
+        }
+        if (options.response_writer) |writer| {
+            writer.writeAll(resp.body) catch return error.WriteFailed;
+        }
+        return .{ .status = @fromBackingInt(@intCast(resp.meta.status)) };
     }
 };
 
@@ -42,11 +66,28 @@ const ClientFetcher = struct {
 // cause here so response allocation failures cannot be retried as network errors.
 const BodyWriter = struct {
     body: *Io.Writer.Allocating,
-    allocation_error: ?Allocator.Error = null,
+    max_bytes: usize = max_response_bytes,
+    allocation_error: ?Error = null,
     writer: Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
 
     fn drain(writer: *Io.Writer, slices: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *BodyWriter = @fieldParentPtr("writer", writer);
+        var incoming: usize = 0;
+        for (slices, 0..) |s, idx| {
+            const mult: usize = if (idx + 1 == slices.len) splat else 1;
+            const part = std.math.mul(usize, s.len, mult) catch {
+                self.allocation_error = error.ResponseTooLarge;
+                return error.WriteFailed;
+            };
+            incoming = std.math.add(usize, incoming, part) catch {
+                self.allocation_error = error.ResponseTooLarge;
+                return error.WriteFailed;
+            };
+        }
+        if (incoming > self.max_bytes or self.body.written().len > self.max_bytes - incoming) {
+            self.allocation_error = error.ResponseTooLarge;
+            return error.WriteFailed;
+        }
         return self.body.writer.writeSplat(slices, splat) catch {
             self.allocation_error = error.OutOfMemory;
             return error.WriteFailed;
@@ -54,14 +95,13 @@ const BodyWriter = struct {
     }
 };
 
-/// Wrap a new `std.http.Client`. Reuse one instance across requests.
+/// Initialize a request helper backed by libcurl (HTTPS-only, bounded timeout & size).
 pub fn init(allocator: Allocator, io: Io) Request {
-    return .{ .client = .{ .allocator = allocator, .io = io }, .allocator = allocator };
+    return .{ .io = io, .allocator = allocator };
 }
 
-/// Tear down the HTTP client.
+/// Tear down the request helper.
 pub fn deinit(self: *Request) void {
-    self.client.deinit();
     self.* = undefined;
 }
 
@@ -93,13 +133,7 @@ fn isRetryable(err: Error) bool {
     };
 }
 
-// Drop all pooled connections after a transport failure. `Client.fetch`
-// releases its request before returning, so there are no active connections.
-fn resetClient(self: *Request) void {
-    const io = self.client.io;
-    self.client.deinit();
-    self.client = .{ .allocator = self.allocator, .io = io };
-}
+// Kept intentionally minimal: libcurl handles are created per call in http.zig.
 
 /// GET `url` and return the response body. The caller owns the slice and
 /// must free it with `self.allocator`.
@@ -113,10 +147,10 @@ fn fetchBody(self: *Request, url: []const u8, fetcher: anytype) Error![]const u8
     var response_writer: BodyWriter = .{ .body = &body };
 
     log.debug("GET {s}", .{url});
-    const result = fetcher.fetch(&self.client, .{
+    const result = fetcher.fetch(self, .{
         .location = .{ .url = url },
         .method = .GET,
-        .headers = .{ .user_agent = .{ .override = "zap/0.1.0" } },
+        .headers = .{ .user_agent = .{ .override = http.default_user_agent } },
         .response_writer = &response_writer.writer,
     }) catch |err| return response_writer.allocation_error orelse err;
     switch (result.status) {
@@ -152,8 +186,7 @@ fn getWithFetcher(self: *Request, url: []const u8, fetcher: anytype) Error![]con
                 retries,
                 max_retries,
             });
-            self.resetClient();
-            try Io.sleep(self.client.io, .fromMilliseconds(retry_delays_ms[retries - 1]), .awake);
+            try Io.sleep(self.io, .fromMilliseconds(retry_delays_ms[retries - 1]), .awake);
             continue;
         };
     }
@@ -170,7 +203,7 @@ const FakeFetcher = struct {
 
     fn fetch(
         self: *FakeFetcher,
-        _: *std.http.Client,
+        _: *Request,
         options: std.http.Client.FetchOptions,
     ) std.http.Client.FetchError!std.http.Client.FetchResult {
         self.calls += 1;

@@ -15,9 +15,13 @@ const File = Io.File;
 const c = @import("c");
 
 const Alpm = @import("Alpm.zig");
+const BuildOverlay = @import("BuildOverlay.zig");
+const Config = @import("Config.zig");
+const PkgbuildGuard = @import("PkgbuildGuard.zig");
 const aur = @import("aur.zig");
 const color = @import("color.zig");
 const review_text = @import("review_text.zig");
+const ui = @import("ui.zig");
 const Request = @import("Request.zig");
 const Pkgbuild = @import("Pkgbuild.zig");
 const Snapshot = @import("Pacman/Snapshot.zig");
@@ -50,6 +54,7 @@ repos: ?[]const []const u8 = null,
 // Optional scoped makepkg overlay & RAM-guarded tmpfs build dir (set by zap CLI).
 makepkg_conf: ?[]const u8 = null,
 fast_build_dir: ?[]const u8 = null,
+tmpfs_cfg: ?*const Config = null,
 // Optional --noconfirm / --needed / --devel / IgnorePkg / SudoBin settings.
 use_ccache: bool = false,
 use_sccache: bool = false,
@@ -577,7 +582,8 @@ fn compareVersions(self: *Pacman) InstallError!void {
             try Alpm.isNewerThan(self.allocator, remote_version, installed)
         else
             false;
-        if (!pkg.value_ptr.requested and remote_newer and self.isIgnored(pkg.key_ptr.*)) {
+        const would_check_devel = self.check_devel and isGitPkg(pkg.key_ptr.*);
+        if (!pkg.value_ptr.requested and (remote_newer or would_check_devel) and self.isIgnored(pkg.key_ptr.*)) {
             try self.print(
                 "{s}::{s} {s}: ignoring package upgrade ({s} -> {s})\n",
                 .{
@@ -1258,6 +1264,7 @@ fn compareUpdateAndInstall(self: *Pacman, item: *PendingPackage, runner: anytype
     }
 
     const at_least_one_diff = try self.reviewSnapshotChanges(allocator, old_files, new_files);
+    self.warnSuspiciousBuildFiles(allocator, item.base(), new_files);
     if (at_least_one_diff) {
         try self.confirmInstall("\nContinue? [Y/n]: ");
     } else {
@@ -1613,6 +1620,20 @@ fn printSourceFile(
     }
 }
 
+fn warnSuspiciousBuildFiles(self: *Pacman, allocator: Allocator, base: []const u8, files: SourceFiles) void {
+    const pal = ui.Palette.init(false);
+    var it = files.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const is_build_script = mem.eql(u8, name, "PKGBUILD") or mem.endsWith(u8, name, ".install");
+        if (!is_build_script or entry.value_ptr.kind != .file) continue;
+        var label_buf: [256]u8 = undefined;
+        const label = std.fmt.bufPrint(&label_buf, "{s}/{s}", .{ base, name }) catch name;
+        _ = PkgbuildGuard.printWarningsForText(allocator, label, entry.value_ptr.contents, pal, self.stdout());
+    }
+    self.flushStdout();
+}
+
 fn bareInstall(self: *Pacman, item: *PendingPackage, pkg_files: SourceFiles, runner: anytype) !void {
     var scratch: std.heap.ArenaAllocator = .init(self.allocator);
     defer scratch.deinit();
@@ -1620,6 +1641,7 @@ fn bareInstall(self: *Pacman, item: *PendingPackage, pkg_files: SourceFiles, run
     while (files.next()) |file| {
         try printSourceFile(scratch.allocator(), self.stdout(), file.key_ptr.*, file.value_ptr.*);
     }
+    self.warnSuspiciousBuildFiles(scratch.allocator(), item.base(), pkg_files);
 
     try self.confirmInstall("Install? [Y/n]: ");
     try self.installUsing(item, runner);
@@ -1826,7 +1848,14 @@ fn makepkgEnviron(self: *Pacman, cwd: []const u8) !std.process.Environ.Map {
     defer self.allocator.free(temporary);
     try Dir.cwd().createDirPath(self.io, temporary);
     try environ.put("TMPDIR", temporary);
-    if (self.fast_build_dir) |fast_dir| {
+    if (self.tmpfs_cfg) |cfg| {
+        const pkg_parent = Dir.path.dirname(cwd) orelse "";
+        const pkgbase = Dir.path.basename(pkg_parent);
+        if (BuildOverlay.selectBuildDir(self.allocator, self.io, cfg, pkgbase)) |pkg_tmpfs| {
+            defer self.allocator.free(pkg_tmpfs);
+            try environ.put("BUILDDIR", pkg_tmpfs);
+        }
+    } else if (self.fast_build_dir) |fast_dir| {
         try environ.put("BUILDDIR", fast_dir);
     }
     if (self.use_sccache) {
@@ -1894,28 +1923,12 @@ fn execCommand(self: *Pacman, argv: []const []const u8, cwd: []const u8) !void {
 
     // Reap the child and restore the terminal before reporting command failure.
     const term = child.wait(self.io) catch |err| {
-        // Hand the terminal back before propagating the error.
-        if (original_fg) |fg| _ = c.tcsetpgrp(stdin_fd, fg);
+        // Hand the terminal back before propagating the error (ignoring SIGTTOU).
+        restoreForegroundGroup(stdin_fd, original_fg);
         return err;
     };
 
-    if (original_fg) |fg| {
-        // The child's group is gone; hand the terminal back to zap's group.
-        // This restore runs while zap is in the background group, which
-        // would otherwise send SIGTTOU and stop us, so ignore it briefly.
-        var old_act: std.posix.Sigaction = undefined;
-        std.posix.sigaction(
-            std.posix.SIG.TTOU,
-            &.{
-                .handler = .{ .handler = std.posix.SIG.IGN },
-                .mask = std.posix.sigemptyset(),
-                .flags = 0,
-            },
-            &old_act,
-        );
-        _ = c.tcsetpgrp(stdin_fd, fg);
-        std.posix.sigaction(std.posix.SIG.TTOU, &old_act, null);
-    }
+    restoreForegroundGroup(stdin_fd, original_fg);
 
     switch (term) {
         .exited => |code| if (code != 0) {
@@ -1927,6 +1940,22 @@ fn execCommand(self: *Pacman, argv: []const []const u8, cwd: []const u8) !void {
             return error.NonzeroStatus;
         },
     }
+}
+
+fn restoreForegroundGroup(stdin_fd: std.posix.fd_t, original_fg: ?std.posix.pid_t) void {
+    const fg = original_fg orelse return;
+    var old_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(
+        std.posix.SIG.TTOU,
+        &.{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        },
+        &old_act,
+    );
+    _ = c.tcsetpgrp(stdin_fd, fg);
+    std.posix.sigaction(std.posix.SIG.TTOU, &old_act, null);
 }
 
 fn cleanupArchiveCaches(self: *Pacman) !void {

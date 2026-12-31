@@ -13,6 +13,7 @@ const c = @import("c");
 const AppImage = @import("AppImage.zig");
 const AurIndex = @import("AurIndex.zig");
 const Config = @import("Config.zig");
+const Desktop = @import("AppImage/Desktop.zig");
 const Snapshot = @import("Pacman/Snapshot.zig");
 const http = @import("http.zig");
 const ui = @import("ui.zig");
@@ -20,7 +21,15 @@ const ui = @import("ui.zig");
 pub const default_index_url = "https://raw.githubusercontent.com/Luxion-AI/zap-skills/main/index.json";
 pub const index_cache_filename = "skills-index.json";
 pub const index_etag_filename = "skills-index.etag";
+pub const index_seq_filename = "skills-index.seq";
 pub const registry_filename = "skills.json";
+
+pub const Capabilities = struct {
+    shell: bool = false,
+    network: bool = false,
+    filesystem_write: bool = false,
+    read_only: bool = false,
+};
 
 pub const IndexSkill = struct {
     id: []const u8,
@@ -33,6 +42,7 @@ pub const IndexSkill = struct {
     source: []const u8 = "",
     scan_status: []const u8 = "unknown",
     scanner: []const u8 = "",
+    capabilities: Capabilities = .{},
 
     pub fn deinit(self: *IndexSkill, allocator: Allocator) void {
         allocator.free(self.id);
@@ -199,6 +209,13 @@ pub fn scanDirStatic(allocator: Allocator, io: Io, root_path: []const u8) ![]Fin
                     .rule = "remote script pipe to shell",
                 });
             }
+            if (hasHiddenUnicode(line)) {
+                try findings.append(allocator, .{
+                    .rel_path = try allocator.dupe(u8, entry.path),
+                    .line_no = line_no,
+                    .rule = "hidden Unicode / bidi / tag injection char",
+                });
+            }
             for (patterns) |pat| {
                 if (containsLower(line, pat.needle)) {
                     try findings.append(allocator, .{
@@ -290,6 +307,151 @@ fn findRegIndex(entries: []const RegistryEntry, id: []const u8) ?usize {
     return null;
 }
 
+fn hasHiddenUnicode(line: []const u8) bool {
+    var view = std.unicode.Utf8View.init(line) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if ((cp >= 0x200B and cp <= 0x200F) or
+            (cp >= 0x202A and cp <= 0x202E) or
+            (cp >= 0x2060 and cp <= 0x2069) or
+            cp == 0xFEFF or
+            (cp >= 0xE0000 and cp <= 0xE007F)) return true;
+    }
+    return false;
+}
+
+fn loadSequence(allocator: Allocator, io: Io, cache_dir: []const u8) u64 {
+    const p = Dir.path.join(allocator, &.{ cache_dir, index_seq_filename }) catch return 0;
+    defer allocator.free(p);
+    const raw = Dir.cwd().readFileAlloc(io, p, allocator, .limited(64)) catch return 0;
+    defer allocator.free(raw);
+    return std.fmt.parseInt(u64, mem.trim(u8, raw, " \t\r\n"), 10) catch 0;
+}
+
+fn saveSequence(allocator: Allocator, io: Io, cache_dir: []const u8, seq: u64) void {
+    const p = Dir.path.join(allocator, &.{ cache_dir, index_seq_filename }) catch return;
+    defer allocator.free(p);
+    var buf: [32]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{d}\n", .{seq}) catch return;
+    if (Dir.createFileAbsolute(io, p, .{})) |f_val| {
+        var f = f_val;
+        f.writeStreamingAll(io, line) catch {};
+        f.close(io);
+    } else |_| {}
+}
+
+pub fn parseIndexSequence(allocator: Allocator, bytes: []const u8) u64 {
+    const SeqOnly = struct { sequence: u64 = 0 };
+    const parsed = std.json.parseFromSlice(SeqOnly, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return 0;
+    defer parsed.deinit();
+    return parsed.value.sequence;
+}
+
+fn verifyPerFileHashesFromIndex(
+    allocator: Allocator,
+    io: Io,
+    cache_dir: []const u8,
+    skill_id: []const u8,
+    stage_dir: []const u8,
+) !void {
+    const cache_path = try Dir.path.join(allocator, &.{ cache_dir, index_cache_filename });
+    defer allocator.free(cache_path);
+    const bytes = Dir.cwd().readFileAlloc(io, cache_path, allocator, .limited(4 * 1024 * 1024)) catch return;
+    defer allocator.free(bytes);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return;
+    defer parsed.deinit();
+    const root_obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return,
+    };
+    const skills_val = root_obj.get("skills") orelse return;
+    const skills_arr = switch (skills_val) {
+        .array => |a| a,
+        else => return,
+    };
+    var files_map: ?std.json.ObjectMap = null;
+    for (skills_arr.items) |item| {
+        const obj = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const id_v = obj.get("id") orelse continue;
+        if (id_v != .string or !mem.eql(u8, id_v.string, skill_id)) continue;
+        if (obj.get("files")) |fv| {
+            if (fv == .object) files_map = fv.object;
+        }
+        break;
+    }
+    const fm = files_map orelse return; // schema v1 compatibility
+
+    var sdir = try Dir.openDirAbsolute(io, stage_dir, .{ .iterate = true });
+    defer sdir.close(io);
+    var walker = try sdir.walkSelectively(allocator);
+    defer walker.deinit();
+    var seen_count: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .sym_link) return error.SymlinkForbidden;
+        if (entry.kind == .directory) {
+            try walker.enter(io, entry);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        const exp_val = fm.get(entry.path) orelse return error.UnlistedSkillFile;
+        if (exp_val != .string or !isHex64(exp_val.string)) return error.InvalidChecksum;
+        const full = try Dir.path.join(allocator, &.{ stage_dir, entry.path });
+        defer allocator.free(full);
+        const got = try AppImage.sha256FileHex(allocator, io, full);
+        defer allocator.free(got);
+        if (!std.ascii.eqlIgnoreCase(got, exp_val.string)) return error.FileHashMismatch;
+        seen_count += 1;
+    }
+    if (seen_count != fm.count()) return error.MissingSkillFile;
+}
+
+/// Pure-Zig Ed25519 detached signature verification (hex-encoded 64-byte sig & 32-byte pubkey).
+pub fn verifyEd25519Hex(message: []const u8, sig_hex: []const u8, pubkey_hex: []const u8) bool {
+    const sig_trim = mem.trim(u8, sig_hex, " \t\r\n");
+    const pk_trim = mem.trim(u8, pubkey_hex, " \t\r\n");
+    if (sig_trim.len != 128 or pk_trim.len != 64) return false;
+    var sig_bytes: [std.crypto.sign.Ed25519.Signature.encoded_length]u8 = undefined;
+    var pk_bytes: [std.crypto.sign.Ed25519.PublicKey.encoded_length]u8 = undefined;
+    _ = std.fmt.hexToBytes(&sig_bytes, sig_trim) catch return false;
+    _ = std.fmt.hexToBytes(&pk_bytes, pk_trim) catch return false;
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sig_bytes);
+    const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(pk_bytes) catch return false;
+    sig.verify(message, pk) catch return false;
+    return true;
+}
+
+/// Compact line-based diff shown when updating/reinstalling an existing SKILL.md.
+fn printSkillDiff(old_bytes: []const u8, new_bytes: []const u8, pal: ui.Palette, stderr: *Io.Writer) void {
+    if (mem.eql(u8, old_bytes, new_bytes)) {
+        stderr.print("  {s}(SKILL.md unchanged){s}\n", .{ pal.dim, pal.reset }) catch {};
+        return;
+    }
+    var old_it = mem.splitScalar(u8, old_bytes, '\n');
+    var new_it = mem.splitScalar(u8, new_bytes, '\n');
+    var line_no: usize = 0;
+    var shown: usize = 0;
+    while (shown < 40) {
+        const oa = old_it.next();
+        const nb = new_it.next();
+        if (oa == null and nb == null) break;
+        line_no += 1;
+        if (oa != null and nb != null and mem.eql(u8, oa.?, nb.?)) continue;
+        if (oa) |ol| {
+            stderr.print("  {s}-{d:>3}: {s}{s}\n", .{ pal.red, line_no, ol, pal.reset }) catch {};
+            shown += 1;
+        }
+        if (nb) |nl| {
+            stderr.print("  {s}+{d:>3}: {s}{s}\n", .{ pal.green, line_no, nl, pal.reset }) catch {};
+            shown += 1;
+        }
+    }
+    if (shown >= 40) stderr.print("  {s}...(diff truncated)...{s}\n", .{ pal.dim, pal.reset }) catch {};
+}
+
 pub fn syncIndex(allocator: Allocator, io: Io, cfg: *const Config) !usize {
     const url = indexUrl(cfg);
     if (!mem.startsWith(u8, url, "https://")) return error.InsecureUrl;
@@ -315,7 +477,22 @@ pub fn syncIndex(allocator: Allocator, io: Io, cfg: *const Config) !usize {
     defer resp.deinit(allocator);
 
     if (resp.meta.status == 304) {
-        const cached = try loadIndex(allocator, io, cfg.cache_dir);
+        const cached_bytes = try Dir.cwd().readFileAlloc(io, cache_path, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(cached_bytes);
+        if (cfg.skill_public_key) |pk_hex| {
+            if (pk_hex.len > 0) {
+                const sig_url = try std.fmt.allocPrint(allocator, "{s}.sig", .{url});
+                defer allocator.free(sig_url);
+                var sig_resp = http.get(allocator, sig_url, .{ .timeout_secs = 15, .max_bytes = 4096 }) catch
+                    return error.SignatureMissing;
+                defer sig_resp.deinit(allocator);
+                if (sig_resp.meta.status < 200 or sig_resp.meta.status >= 300) return error.SignatureMissing;
+                if (!verifyEd25519Hex(cached_bytes, sig_resp.body, pk_hex)) return error.InvalidSignature;
+            }
+        } else if (cfg.require_skill_sig) {
+            return error.PublicKeyNotConfigured;
+        }
+        const cached = try parseIndexJson(allocator, cached_bytes);
         defer {
             for (cached) |*s| s.deinit(allocator);
             allocator.free(cached);
@@ -331,6 +508,27 @@ pub fn syncIndex(allocator: Allocator, io: Io, cfg: *const Config) !usize {
         allocator.free(parsed);
     }
 
+    // Optional / required Ed25519 signature verification over exact index.json bytes.
+    if (cfg.skill_public_key) |pk_hex| {
+        if (pk_hex.len > 0) {
+            const sig_url = try std.fmt.allocPrint(allocator, "{s}.sig", .{url});
+            defer allocator.free(sig_url);
+            var sig_resp = http.get(allocator, sig_url, .{ .timeout_secs = 15, .max_bytes = 4096 }) catch
+                return error.SignatureMissing;
+            defer sig_resp.deinit(allocator);
+            if (sig_resp.meta.status < 200 or sig_resp.meta.status >= 300) return error.SignatureMissing;
+            if (!verifyEd25519Hex(resp.body, sig_resp.body, pk_hex)) return error.InvalidSignature;
+        }
+    } else if (cfg.require_skill_sig) {
+        return error.PublicKeyNotConfigured;
+    }
+
+    const new_seq = parseIndexSequence(allocator, resp.body);
+    const old_seq = loadSequence(allocator, io, cfg.cache_dir);
+    if (new_seq > 0 and old_seq > 0 and new_seq < old_seq) {
+        return error.IndexRollbackDetected;
+    }
+
     const tmp_path = try AppImage.uniqueTmpPath(allocator, cfg.cache_dir, "skills-idx");
     defer {
         Dir.deleteFileAbsolute(io, tmp_path) catch {};
@@ -342,13 +540,22 @@ pub fn syncIndex(allocator: Allocator, io: Io, cfg: *const Config) !usize {
         try f.writeStreamingAll(io, resp.body);
     }
     try Dir.renameAbsolute(tmp_path, cache_path, io);
+    if (new_seq > old_seq) saveSequence(allocator, io, cfg.cache_dir, new_seq);
 
     if (resp.meta.etag.len > 0) {
-        if (Dir.createFileAbsolute(io, etag_path, .{})) |ef_val| {
-            var ef = ef_val;
-            ef.writeStreamingAll(io, resp.meta.etag) catch {};
-            ef.close(io);
-        } else |_| {}
+        const etag_tmp = AppImage.uniqueTmpPath(allocator, cfg.cache_dir, "skills-etag") catch null;
+        defer if (etag_tmp) |et| {
+            Dir.deleteFileAbsolute(io, et) catch {};
+            allocator.free(et);
+        };
+        if (etag_tmp) |et| {
+            if (Dir.createFileAbsolute(io, et, .{})) |ef_val| {
+                var ef = ef_val;
+                const ok = if (ef.writeStreamingAll(io, resp.meta.etag)) true else |_| false;
+                ef.close(io);
+                if (ok) Dir.renameAbsolute(et, etag_path, io) catch {};
+            } else |_| {}
+        }
     }
     return parsed.len;
 }
@@ -365,9 +572,11 @@ pub fn parseIndexJson(allocator: Allocator, bytes: []const u8) ![]IndexSkill {
         source: []const u8 = "",
         scan_status: []const u8 = "unknown",
         scanner: []const u8 = "",
+        capabilities: Capabilities = .{},
     };
     const JsonIndex = struct {
         schema: u32 = 1,
+        sequence: u64 = 0,
         skills: []JsonSkill = &.{},
     };
     const parsed = try std.json.parseFromSlice(JsonIndex, allocator, bytes, .{ .ignore_unknown_fields = true });
@@ -393,6 +602,7 @@ pub fn parseIndexJson(allocator: Allocator, bytes: []const u8) ![]IndexSkill {
             .source = try dupeOpt(allocator, js.source),
             .scan_status = try dupeOpt(allocator, js.scan_status),
             .scanner = try dupeOpt(allocator, js.scanner),
+            .capabilities = js.capabilities,
         });
     }
     return try out.toOwnedSlice(allocator);
@@ -414,7 +624,7 @@ fn resolveTargetDirs(allocator: Allocator, io: Io, cfg: *const Config, spec_opt:
     }
     const spec = spec_opt orelse cfg.skill_targets orelse "auto";
     if (mem.eql(u8, spec, "auto")) {
-        const candidates = [_][]const u8{ ".agents/skills", ".gemini/config/skills" };
+        const candidates = [_][]const u8{ ".agents/skills", ".gemini/config/skills", ".config/opencode/skills" };
         for (candidates) |rel| {
             const full = try Dir.path.join(allocator, &.{ cfg.home, rel });
             if (Dir.accessAbsolute(io, full, .{})) |_| {
@@ -434,16 +644,77 @@ fn resolveTargetDirs(allocator: Allocator, io: Io, cfg: *const Config, spec_opt:
         if (mem.eql(u8, tok, "all")) {
             try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".agents/skills" }));
             try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".gemini/config/skills" }));
+            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".config/opencode/skills" }));
             try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".claude/skills" }));
         } else if (mem.eql(u8, tok, "agents")) {
             try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".agents/skills" }));
         } else if (mem.eql(u8, tok, "gemini") or mem.eql(u8, tok, "antigravity")) {
             try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".gemini/config/skills" }));
+        } else if (mem.eql(u8, tok, "opencode")) {
+            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".config/opencode/skills" }));
         } else if (mem.eql(u8, tok, "claude")) {
             try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".claude/skills" }));
+        } else {
+            return error.InvalidSkillTarget;
         }
     }
+    if (dirs.items.len == 0) return error.InvalidSkillTarget;
     return dirs;
+}
+
+const max_skill_uncompressed_bytes: u64 = 64 * 1024 * 1024;
+
+fn validateSkillArchiveFile(allocator: Allocator, io: Io, tar_path: []const u8) !void {
+    var f = try Dir.openFileAbsolute(io, tar_path, .{});
+    defer f.close(io);
+    var file_buf: [8192]u8 = undefined;
+    var reader = f.reader(io, &file_buf);
+    var gzip_buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    var decompress = std.compress.flate.Decompress.init(&reader.interface, .gzip, &gzip_buffer);
+
+    var archive_root: ?[]const u8 = null;
+    defer if (archive_root) |r| allocator.free(r);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = seen.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        seen.deinit(allocator);
+    }
+    var total_bytes: u64 = 0;
+    var file_name_buffer: [Dir.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [Dir.max_path_bytes]u8 = undefined;
+    var iterator: std.tar.Iterator = .init(&decompress.reader, .{
+        .file_name_buffer = &file_name_buffer,
+        .link_name_buffer = &link_name_buffer,
+    });
+    while (try iterator.next()) |entry| {
+        if (entry.kind != .file and entry.kind != .directory) return error.UnsafeArchiveEntry;
+        if (Dir.path.isAbsolute(entry.name)) return error.InvalidSnapshot;
+        total_bytes = std.math.add(u64, total_bytes, entry.size) catch return error.ArchiveTooLarge;
+        if (total_bytes > max_skill_uncompressed_bytes) return error.ArchiveTooLarge;
+        const name = mem.trimEnd(u8, entry.name, "/");
+        var comps = mem.splitScalar(u8, name, '/');
+        while (comps.next()) |comp| {
+            if (comp.len == 0 or mem.eql(u8, comp, ".") or mem.eql(u8, comp, "..")) {
+                return error.InvalidSnapshot;
+            }
+        }
+        const root_end = mem.indexOfScalar(u8, name, '/') orelse name.len;
+        if (archive_root) |root| {
+            if (!mem.eql(u8, root, name[0..root_end])) return error.InvalidSnapshot;
+        } else {
+            archive_root = try allocator.dupe(u8, name[0..root_end]);
+        }
+        if (seen.contains(name)) return error.InvalidSnapshot;
+        try seen.put(allocator, try allocator.dupe(u8, name), {});
+    }
+    var trailing: [4096]u8 = undefined;
+    while (true) {
+        const n = try decompress.reader.readSliceShort(&trailing);
+        if (n == 0) break;
+        total_bytes = std.math.add(u64, total_bytes, n) catch return error.ArchiveTooLarge;
+        if (total_bytes > max_skill_uncompressed_bytes) return error.ArchiveTooLarge;
+    }
 }
 
 fn copyLocalSkillDir(allocator: Allocator, io: Io, src_root: []const u8, dst_root: []const u8) !void {
@@ -552,6 +823,8 @@ pub fn install(
     var src_owned: []u8 = undefined;
     var scan_status_owned: []u8 = undefined;
     var sha_owned: []u8 = undefined;
+    var caps: Capabilities = .{};
+    var from_mirror = false;
 
     const stage_label = try AppImage.uniqueTmpPath(allocator, store_root, ".stage");
     defer {
@@ -607,6 +880,7 @@ pub fn install(
         }
         var hmeta = try http.downloadFile(allocator, meta.archive_url, dl_tmp, .{
             .timeout_secs = 60,
+            .max_bytes = 32 * 1024 * 1024,
             .show_progress = false,
         });
         defer hmeta.deinit(allocator);
@@ -621,15 +895,14 @@ pub fn install(
         }
         try stderr.print("{s}::{s} Verified SHA-256 for {s}\n", .{ pal.green, pal.reset, meta.id });
 
-        const raw_tar = try Dir.cwd().readFileAlloc(io, dl_tmp, allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(raw_tar);
-        try Snapshot.validateArchive(allocator, raw_tar);
+        try validateSkillArchiveFile(allocator, io, dl_tmp);
 
         var stage_dir = try Dir.openDirAbsolute(io, stage_label, .{});
         defer stage_dir.close(io);
         var tar_file = try Dir.openFileAbsolute(io, dl_tmp, .{});
         defer tar_file.close(io);
         try Snapshot.extractFromFile(io, stage_dir, tar_file);
+        try verifyPerFileHashesFromIndex(allocator, io, cfg.cache_dir, meta.id, stage_label);
 
         id_owned = try allocator.dupe(u8, meta.id);
         version_owned = try allocator.dupe(u8, meta.version);
@@ -637,6 +910,8 @@ pub fn install(
         src_owned = try allocator.dupe(u8, meta.source);
         scan_status_owned = try allocator.dupe(u8, meta.scan_status);
         sha_owned = try allocator.dupe(u8, meta.sha256);
+        caps = meta.capabilities;
+        from_mirror = true;
     }
     defer allocator.free(id_owned);
     defer allocator.free(version_owned);
@@ -666,24 +941,76 @@ pub fn install(
     }
     const ext_ok = runExternalSkillspector(allocator, io, environ_map, stage_label, stderr);
     if (ext_ok) |passed| {
-        if (!passed and !skip_review and !noconfirm) {
+        if (!passed and !skip_review) {
             try stderr.writeAll("error: SkillSpector reported findings; refusing installation (review manually or pass --skip-review).\n");
             try stderr.flush();
             return error.SecurityScanFailed;
         }
     }
 
-    // Mandatory SKILL.md review before activating.
+    // Mandatory capability summary & SKILL.md review before activating.
+    if (!from_mirror) {
+        const meta_p = try Dir.path.join(allocator, &.{ stage_label, "skill.meta.json" });
+        defer allocator.free(meta_p);
+        if (Dir.cwd().readFileAlloc(io, meta_p, allocator, .limited(64 * 1024))) |mraw| {
+            defer allocator.free(mraw);
+            const MetaFile = struct { capabilities: Capabilities = .{} };
+            if (std.json.parseFromSlice(MetaFile, allocator, mraw, .{ .ignore_unknown_fields = true })) |mp| {
+                defer mp.deinit();
+                caps = mp.value.capabilities;
+            } else |_| {}
+        } else |_| {}
+    }
+
     if (!skip_review and !noconfirm) {
         if (c.isatty(std.posix.STDIN_FILENO) == 0) {
             try stderr.writeAll("zap skill: refusing non-interactive install without review (pass --skip-review or --noconfirm).\n");
             try stderr.flush();
             return error.ReviewRequired;
         }
+        try ui.section(stderr, pal, "Declared Capabilities");
+        try stderr.print("  shell={s}  network={s}  write={s}  read_only={s}\n", .{
+            if (caps.shell) "YES" else "no",
+            if (caps.network) "YES" else "no",
+            if (caps.filesystem_write) "YES" else "no",
+            if (caps.read_only) "yes" else "no",
+        });
+        if (caps.shell or caps.network) {
+            try stderr.print("  {s}NOTE:{s} this skill declares elevated capabilities (shell/network) — review carefully!\n", .{ pal.yellow, pal.reset });
+        }
         try ui.section(stderr, pal, "SKILL.md Review");
-        const preview = if (smd_bytes.len > 1500) smd_bytes[0..1500] else smd_bytes;
-        try stderr.print("{s}\n", .{preview});
-        if (smd_bytes.len > 1500) try stderr.writeAll("...(truncated)...\n");
+        const existing_smd_path = try Dir.path.join(allocator, &.{ store_root, id_owned, "SKILL.md" });
+        defer allocator.free(existing_smd_path);
+        if (Dir.cwd().readFileAlloc(io, existing_smd_path, allocator, .limited(512 * 1024))) |old_smd| {
+            defer allocator.free(old_smd);
+            printSkillDiff(old_smd, smd_bytes, pal, stderr);
+        } else |_| {
+            const preview = if (smd_bytes.len > 1500) smd_bytes[0..1500] else smd_bytes;
+            try ui.writeSanitized(stderr, preview);
+            try stderr.writeByte('\n');
+            if (smd_bytes.len > 1500) try stderr.writeAll("...(truncated)...\n");
+        }
+        if (Dir.openDirAbsolute(io, stage_label, .{ .iterate = true })) |sd_val| {
+            var sd = sd_val;
+            defer sd.close(io);
+            if (sd.walkSelectively(allocator)) |w_val| {
+                var w = w_val;
+                defer w.deinit();
+                var extras: usize = 0;
+                while (w.next(io) catch null) |ent| {
+                    if (ent.kind == .directory) {
+                        w.enter(io, ent) catch {};
+                        continue;
+                    }
+                    if (ent.kind != .file or mem.eql(u8, ent.path, "SKILL.md")) continue;
+                    if (extras == 0) try stderr.print("  {s}Bundled files (review carefully):{s}\n", .{ pal.yellow, pal.reset });
+                    try stderr.writeAll("   • ");
+                    try ui.writeSanitized(stderr, ent.path);
+                    try stderr.writeByte('\n');
+                    extras += 1;
+                }
+            } else |_| {}
+        } else |_| {}
         try stderr.print("{s}==>{s} Install skill `{s}` ({s}) [scan={s}]? [y/N]: ", .{
             pal.mint, pal.reset, id_owned, version_owned, scan_status_owned,
         });
@@ -715,10 +1042,17 @@ pub fn install(
     var prev_sha: []const u8 = "";
     var saved_bak: []const u8 = "";
     var rotated = false;
+    var promoted = false;
     defer {
         if (prev_ver.len > 0) allocator.free(prev_ver);
         if (prev_sha.len > 0) allocator.free(prev_sha);
         if (saved_bak.len > 0) allocator.free(saved_bak);
+    }
+    errdefer {
+        if (promoted) {
+            Dir.cwd().deleteTree(io, final_dir) catch {};
+            if (rotated) Dir.renameAbsolute(bak_dir, final_dir, io) catch {};
+        }
     }
     if (findRegIndex(entries.items, id_owned)) |ri| {
         const old = entries.items[ri];
@@ -736,6 +1070,7 @@ pub fn install(
         if (rotated) Dir.renameAbsolute(bak_dir, final_dir, io) catch {};
         return err;
     };
+    promoted = true;
 
     // Create symlinks in selected agent directories (never clobber unrelated user dirs).
     var target_dirs = try resolveTargetDirs(allocator, io, cfg, target_spec);
@@ -748,6 +1083,16 @@ pub fn install(
         for (linked.items) |l| allocator.free(l);
         linked.deinit(allocator);
     }
+    // Preserve previously recorded zap-managed symlinks so switching --target never leaks orphans.
+    if (findRegIndex(entries.items, id_owned)) |ri| {
+        for (entries.items[ri].symlinks) |old_link| {
+            var rbuf: [Dir.max_path_bytes]u8 = undefined;
+            const n = Dir.readLinkAbsolute(io, old_link, &rbuf) catch continue;
+            if (Desktop.isPathInsideDir(rbuf[0..n], store_root)) {
+                try linked.append(allocator, try allocator.dupe(u8, old_link));
+            }
+        }
+    }
     for (target_dirs.items) |tdir| {
         try Dir.cwd().createDirPath(io, tdir);
         const link_path = try Dir.path.join(allocator, &.{ tdir, id_owned });
@@ -757,7 +1102,7 @@ pub fn install(
                 var rbuf: [Dir.max_path_bytes]u8 = undefined;
                 const n = Dir.readLinkAbsolute(io, link_path, &rbuf) catch 0;
                 const target = rbuf[0..n];
-                if (mem.startsWith(u8, target, store_root)) {
+                if (Desktop.isPathInsideDir(target, store_root)) {
                     Dir.deleteFileAbsolute(io, link_path) catch {};
                 } else {
                     safe_to_link = false;
@@ -773,7 +1118,18 @@ pub fn install(
             continue;
         }
         try Dir.symLinkAbsolute(io, final_dir, link_path, .{});
-        try linked.append(allocator, link_path);
+        var dup = false;
+        for (linked.items) |existing| {
+            if (mem.eql(u8, existing, link_path)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            allocator.free(link_path);
+        } else {
+            try linked.append(allocator, link_path);
+        }
     }
 
     const new_entry: RegistryEntry = .{
@@ -797,6 +1153,7 @@ pub fn install(
         try entries.append(allocator, new_entry);
     }
     try saveRegistry(allocator, io, cfg.data_dir, entries.items);
+    promoted = false;
 
     try stderr.print("{s}::{s} Installed skill {s}{s}{s} ({s}) -> {d} agent target(s)\n", .{
         pal.green, pal.reset, pal.bold, id_owned, pal.reset, version_owned, new_entry.symlinks.len,
@@ -942,9 +1299,21 @@ pub fn removeSkill(allocator: Allocator, io: Io, cfg: *const Config, id: []const
     var removed = entries.orderedRemove(ri);
     defer removed.deinit(allocator);
 
-    for (removed.symlinks) |link| Dir.deleteFileAbsolute(io, link) catch {};
-    Dir.cwd().deleteTree(io, removed.skill_dir) catch {};
-    if (removed.backup_dir.len > 0) Dir.cwd().deleteTree(io, removed.backup_dir) catch {};
+    const store_root = try skillsStoreRoot(allocator, cfg);
+    defer allocator.free(store_root);
+    for (removed.symlinks) |link| {
+        var rbuf: [Dir.max_path_bytes]u8 = undefined;
+        const n = Dir.readLinkAbsolute(io, link, &rbuf) catch continue;
+        if (Desktop.isPathInsideDir(rbuf[0..n], store_root)) {
+            Dir.deleteFileAbsolute(io, link) catch {};
+        }
+    }
+    if (Desktop.isPathInsideDir(removed.skill_dir, store_root)) {
+        Dir.cwd().deleteTree(io, removed.skill_dir) catch {};
+    }
+    if (removed.backup_dir.len > 0 and Desktop.isPathInsideDir(removed.backup_dir, store_root)) {
+        Dir.cwd().deleteTree(io, removed.backup_dir) catch {};
+    }
     try saveRegistry(allocator, io, cfg.data_dir, entries.items);
     try stderr.print("{s}::{s} Removed skill {s}\n", .{ pal.green, pal.reset, id });
     try stderr.flush();
@@ -1064,6 +1433,7 @@ pub fn doctorSkill(allocator: Allocator, io: Io, environ_map: *const std.process
     try ui.boxHeader(stdout, pal, "zap Skill Doctor", "Verified Mirror, Store, Targets & SkillSpector");
     try ui.statusRow(stdout, pal, .ok, "Skill mirror URL", indexUrl(cfg));
     try ui.statusRow(stdout, pal, if (h.has_index) .ok else .opt, "skills-index.json", if (h.has_index) "cached" else "missing (run `zap skill sync`)");
+    try ui.statusRow(stdout, pal, if (cfg.skill_public_key != null) .ok else .opt, "Ed25519 signature", if (cfg.skill_public_key != null) "SkillPublicKey configured (enforced)" else "unset (set SkillPublicKey in zap.conf)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "skillspector")) .ok else .opt, "skillspector", "NVIDIA SkillSpector (`uv tool install skillspector`)");
     var mb: [64]u8 = undefined;
     try ui.statusRow(stdout, pal, if (h.broken == 0) .ok else .warn, "Managed skills", std.fmt.bufPrint(&mb, "{d} installed · {d} broken", .{ h.count, h.broken }) catch "");
@@ -1116,4 +1486,18 @@ test "scanDirStatic flags risky commands and passes clean SKILL.md" {
         testing.allocator.free(hits);
     }
     try testing.expectEqual(@as(usize, 1), hits.len);
+}
+
+test "verifyEd25519Hex validates authentic signatures and rejects tampered payloads" {
+    const testing = std.testing;
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const seed: [32]u8 = @splat(0x42);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    const msg = "{\"schema\":1,\"skills\":[]}\n";
+    const sig = try kp.sign(msg, null);
+    const pk_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
+    const sig_hex = std.fmt.bytesToHex(sig.toBytes(), .lower);
+    try testing.expect(verifyEd25519Hex(msg, &sig_hex, &pk_hex));
+    try testing.expect(!verifyEd25519Hex("{\"schema\":1,\"skills\":[evil]}\n", &sig_hex, &pk_hex));
+    try testing.expect(!verifyEd25519Hex(msg, "deadbeef", &pk_hex));
 }

@@ -1,4 +1,4 @@
-# Fish shell completions for zap (zap-next v0.5.0: pacman + AUR + AppImage + Agent Skills)
+# Fish shell completions for zap (zap-next v0.5.5: pacman + AUR + AppImage + Agent Skills)
 
 function __zap_installed_pkgs
     pacman -Qq 2>/dev/null
@@ -92,6 +92,7 @@ complete -c zap -l repo -d "Restrict operation to official repositories"
 complete -c zap -l appimage -d "Restrict operation to AppImages"
 complete -c zap -s q -l quiet -d "Print bare package names"
 complete -c zap -l json -d "Emit machine-readable JSON"
+complete -c zap -l deep -d "Force full recursive disk-size walk in zap stats"
 complete -c zap -l dry-run -d "Preview upgrade plan with [CORE] badges"
 complete -c zap -l raw -d "Disable bat highlighting for -Gp"
 complete -c zap -l sort -x -a "relevance votes pop name recent" -d "Sort AUR search results"
@@ -138,7 +139,7 @@ complete -c zap -n __zap_skill_needs_sub -a "update" -d "Update managed skills f
 complete -c zap -n __zap_skill_needs_sub -a "rollback" -d "Swap skill back to .bak version"
 complete -c zap -n __zap_skill_needs_sub -a "remove" -d "Remove skill & zap-managed symlinks"
 complete -c zap -n __zap_skill_needs_sub -a "doctor" -d "Audit skill mirror, store & SkillSpector"
-complete -c zap -n __zap_using_skill -l target -x -a "agents gemini claude all" -d "Target agent skill directories"
+complete -c zap -n __zap_using_skill -l target -x -a "agents gemini opencode claude all" -d "Target agent skill directories"
 complete -c zap -n __zap_using_skill -l skip-review -d "Skip SKILL.md confirmation prompt"
 complete -c zap -n "__zap_using_skill; and __fish_seen_subcommand_from info scan update rollback remove" -a "(__zap_skills)"
 

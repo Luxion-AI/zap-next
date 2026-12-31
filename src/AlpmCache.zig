@@ -239,15 +239,22 @@ fn openValid(io: Io, allocator: Allocator, cache_dir: []const u8, expected_fp: u
     if (hdr.sync_hash_cap == 0 or (hdr.sync_hash_cap & (hdr.sync_hash_cap - 1)) != 0) return error.InvalidCache;
     if (hdr.local_hash_cap == 0 or (hdr.local_hash_cap & (hdr.local_hash_cap - 1)) != 0) return error.InvalidCache;
 
-    const sync_bytes = @as(u64, hdr.sync_count) * @sizeOf(SyncRecord);
-    const local_bytes = @as(u64, hdr.local_count) * @sizeOf(LocalRecord);
-    const sh_bytes = @as(u64, hdr.sync_hash_cap) * @sizeOf(HashEntry);
-    const lh_bytes = @as(u64, hdr.local_hash_cap) * @sizeOf(HashEntry);
-    if (hdr.sync_off + sync_bytes > mapped.len or
-        hdr.local_off + local_bytes > mapped.len or
-        hdr.sync_hash_off + sh_bytes > mapped.len or
-        hdr.local_hash_off + lh_bytes > mapped.len or
-        hdr.strings_off + hdr.strings_len > mapped.len) return error.InvalidCache;
+    const sync_bytes = std.math.mul(u64, @as(u64, hdr.sync_count), @sizeOf(SyncRecord)) catch return error.InvalidCache;
+    const local_bytes = std.math.mul(u64, @as(u64, hdr.local_count), @sizeOf(LocalRecord)) catch return error.InvalidCache;
+    const sh_bytes = std.math.mul(u64, @as(u64, hdr.sync_hash_cap), @sizeOf(HashEntry)) catch return error.InvalidCache;
+    const lh_bytes = std.math.mul(u64, @as(u64, hdr.local_hash_cap), @sizeOf(HashEntry)) catch return error.InvalidCache;
+    if (hdr.sync_off % @alignOf(SyncRecord) != 0 or
+        hdr.local_off % @alignOf(LocalRecord) != 0 or
+        hdr.sync_hash_off % @alignOf(HashEntry) != 0 or
+        hdr.local_hash_off % @alignOf(HashEntry) != 0) return error.InvalidCache;
+    const sync_end = std.math.add(u64, hdr.sync_off, sync_bytes) catch return error.InvalidCache;
+    const local_end = std.math.add(u64, hdr.local_off, local_bytes) catch return error.InvalidCache;
+    const sh_end = std.math.add(u64, hdr.sync_hash_off, sh_bytes) catch return error.InvalidCache;
+    const lh_end = std.math.add(u64, hdr.local_hash_off, lh_bytes) catch return error.InvalidCache;
+    const str_end = std.math.add(u64, hdr.strings_off, hdr.strings_len) catch return error.InvalidCache;
+    if (sync_end > mapped.len or local_end > mapped.len or sh_end > mapped.len or lh_end > mapped.len or str_end > mapped.len) {
+        return error.InvalidCache;
+    }
 
     const sync_ptr: [*]const SyncRecord = @ptrCast(@alignCast(mapped.ptr + hdr.sync_off));
     const local_ptr: [*]const LocalRecord = @ptrCast(@alignCast(mapped.ptr + hdr.local_off));
@@ -272,7 +279,9 @@ pub fn deinit(self: *AlpmCache) void {
 
 pub fn getStr(self: *const AlpmCache, s: Slice) []const u8 {
     if (s.len == 0) return "";
-    return self.strings[s.off .. s.off + s.len];
+    const end = std.math.add(usize, s.off, s.len) catch return "";
+    if (end > self.strings.len) return "";
+    return self.strings[s.off..end];
 }
 
 pub fn installedVersion(self: *const AlpmCache, pkg_name: []const u8) ?[]const u8 {
@@ -288,6 +297,7 @@ pub fn getLocal(self: *const AlpmCache, pkg_name: []const u8) ?LocalView {
     while (probes < self.header.local_hash_cap) : (probes += 1) {
         const entry = self.local_hash[slot];
         if (entry.rec_idx == empty_slot) return null;
+        if (entry.rec_idx >= self.local_records.len) return null;
         if (entry.hash == h) {
             const rec = &self.local_records[entry.rec_idx];
             if (mem.eql(u8, self.getStr(rec.name), pkg_name)) {
@@ -308,6 +318,7 @@ pub fn findSyncPkg(self: *const AlpmCache, pkg_name: []const u8) ?SyncView {
     while (probes < self.header.sync_hash_cap) : (probes += 1) {
         const entry = self.sync_hash[slot];
         if (entry.rec_idx == empty_slot) return null;
+        if (entry.rec_idx >= self.sync_records.len) return null;
         if (entry.hash == h) {
             const rec = &self.sync_records[entry.rec_idx];
             if (mem.eql(u8, self.getStr(rec.name), pkg_name)) {

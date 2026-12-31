@@ -194,6 +194,8 @@ pub fn extractFromFile(io: Io, dest_dir: Dir, file: Io.File) ExtractError!void {
     while (try decompress.reader.readSliceShort(&trailing) != 0) {}
 }
 
+const max_snapshot_uncompressed_bytes: u64 = 256 * 1024 * 1024;
+
 // Git cannot track a file below a tracked symlink. Reject such archives before
 // extraction so an earlier link cannot redirect later writes outside staging.
 pub fn validateArchive(allocator: Allocator, bytes: []const u8) !void {
@@ -207,6 +209,7 @@ pub fn validateArchive(allocator: Allocator, bytes: []const u8) !void {
         while (keys.next()) |key| allocator.free(key.*);
         names.deinit(allocator);
     }
+    var total_bytes: u64 = 0;
     var file_name_buffer: [Dir.max_path_bytes]u8 = undefined;
     var link_name_buffer: [Dir.max_path_bytes]u8 = undefined;
     var iterator: std.tar.Iterator = .init(&decompress.reader, .{
@@ -214,6 +217,8 @@ pub fn validateArchive(allocator: Allocator, bytes: []const u8) !void {
         .link_name_buffer = &link_name_buffer,
     });
     while (try iterator.next()) |entry| {
+        total_bytes = std.math.add(u64, total_bytes, entry.size) catch return error.InvalidSnapshot;
+        if (total_bytes > max_snapshot_uncompressed_bytes) return error.InvalidSnapshot;
         if (Dir.path.isAbsolute(entry.name)) return error.InvalidSnapshot;
         const name = std.mem.trimEnd(u8, entry.name, "/");
         var components = std.mem.splitScalar(u8, name, '/');
@@ -231,6 +236,13 @@ pub fn validateArchive(allocator: Allocator, bytes: []const u8) !void {
         if (names.contains(key)) return error.InvalidSnapshot;
         try names.put(allocator, key, entry.kind == .sym_link);
         if (archive_root == null) archive_root = key[0..root_end];
+    }
+    var trailing: [4096]u8 = undefined;
+    while (true) {
+        const n = try decompress.reader.readSliceShort(&trailing);
+        if (n == 0) break;
+        total_bytes = std.math.add(u64, total_bytes, n) catch return error.InvalidSnapshot;
+        if (total_bytes > max_snapshot_uncompressed_bytes) return error.InvalidSnapshot;
     }
     var entries = names.keyIterator();
     while (entries.next()) |name| {

@@ -104,8 +104,9 @@ pub const PackageView = struct {
         return self.index.getStr(self.rec.url_path);
     }
     pub fn listSlice(self: PackageView, ls: ListSlice, idx: usize) []const u8 {
-        const entry = self.index.lists[ls.off + idx];
-        return self.index.getStr(entry);
+        const pos = std.math.add(usize, ls.off, idx) catch return "";
+        if (pos >= self.index.lists.len) return "";
+        return self.index.getStr(self.index.lists[pos]);
     }
 };
 
@@ -194,16 +195,19 @@ fn initFromMapped(mapped: []align(std.heap.page_size_min) const u8) OpenError!Au
         return error.InvalidIndex;
     }
 
-    const rec_bytes = @as(u64, header.pkg_count) * @sizeOf(Record);
-    const hash_bytes = @as(u64, header.hash_cap) * @sizeOf(HashEntry);
-    const list_bytes = @as(u64, header.list_count) * @sizeOf(Slice);
+    const rec_bytes = std.math.mul(u64, @as(u64, header.pkg_count), @sizeOf(Record)) catch return error.InvalidIndex;
+    const hash_bytes = std.math.mul(u64, @as(u64, header.hash_cap), @sizeOf(HashEntry)) catch return error.InvalidIndex;
+    const list_bytes = std.math.mul(u64, @as(u64, header.list_count), @sizeOf(Slice)) catch return error.InvalidIndex;
     if (header.records_off % @alignOf(Record) != 0 or
         header.hash_off % @alignOf(HashEntry) != 0 or
         header.lists_off % @alignOf(Slice) != 0) return error.InvalidIndex;
-    if (header.records_off + rec_bytes > mapped.len or
-        header.hash_off + hash_bytes > mapped.len or
-        header.lists_off + list_bytes > mapped.len or
-        header.strings_off + header.strings_len > mapped.len) return error.InvalidIndex;
+    const rec_end = std.math.add(u64, header.records_off, rec_bytes) catch return error.InvalidIndex;
+    const hash_end = std.math.add(u64, header.hash_off, hash_bytes) catch return error.InvalidIndex;
+    const list_end = std.math.add(u64, header.lists_off, list_bytes) catch return error.InvalidIndex;
+    const str_end = std.math.add(u64, header.strings_off, header.strings_len) catch return error.InvalidIndex;
+    if (rec_end > mapped.len or hash_end > mapped.len or list_end > mapped.len or str_end > mapped.len) {
+        return error.InvalidIndex;
+    }
 
     const rec_ptr: [*]const Record = @ptrCast(@alignCast(mapped.ptr + header.records_off));
     const hash_ptr: [*]const HashEntry = @ptrCast(@alignCast(mapped.ptr + header.hash_off));
@@ -226,7 +230,9 @@ pub fn deinit(self: *AurIndex) void {
 
 pub fn getStr(self: *const AurIndex, s: Slice) []const u8 {
     if (s.len == 0) return "";
-    return self.strings[s.off .. s.off + s.len];
+    const end = std.math.add(usize, s.off, s.len) catch return "";
+    if (end > self.strings.len) return "";
+    return self.strings[s.off..end];
 }
 
 pub fn get(self: *const AurIndex, pkg_name: []const u8) ?PackageView {
@@ -237,6 +243,7 @@ pub fn get(self: *const AurIndex, pkg_name: []const u8) ?PackageView {
     while (probes < self.header.hash_cap) : (probes += 1) {
         const entry = self.hash_table[slot];
         if (entry.rec_idx == empty_slot) return null;
+        if (entry.rec_idx >= self.records.len) return null;
         if (entry.hash == h) {
             const rec = &self.records[entry.rec_idx];
             if (mem.eql(u8, self.getStr(rec.name), pkg_name)) {
@@ -448,8 +455,9 @@ fn saveStamp(
 ) !void {
     const path = try Dir.path.join(allocator, &.{ cache_dir, stamp_filename });
     defer allocator.free(path);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ path, std.c.getpid() });
     defer allocator.free(tmp_path);
+    defer Dir.deleteFileAbsolute(io, tmp_path) catch {};
     const content = try std.fmt.allocPrint(
         allocator,
         "{d}\n{s}\n{s}\n",
@@ -463,6 +471,22 @@ fn saveStamp(
 }
 
 pub fn sync(
+    allocator: Allocator,
+    io: Io,
+    cache_dir: []const u8,
+    force: bool,
+    ttl_secs: i64,
+) !SyncStatus {
+    try Dir.cwd().createDirPath(io, cache_dir);
+    const lock_path = try Dir.path.join(allocator, &.{ cache_dir, "aur.idx.lock" });
+    defer allocator.free(lock_path);
+    var lock_file = try Dir.createFileAbsolute(io, lock_path, .{});
+    defer lock_file.close(io);
+    if (c.flock(lock_file.handle, c.LOCK_EX) != 0) return error.LockFailed;
+    return syncAssumingLocked(allocator, io, cache_dir, force, ttl_secs);
+}
+
+pub fn syncAssumingLocked(
     allocator: Allocator,
     io: Io,
     cache_dir: []const u8,
@@ -484,7 +508,9 @@ pub fn sync(
         return .fresh;
     }
 
-    const gz_tmp = try Dir.path.join(allocator, &.{ cache_dir, "packages-meta-ext-v1.json.gz.tmp" });
+    const gz_name = try std.fmt.allocPrint(allocator, "packages-meta-ext-v1.json.gz.tmp.{d}", .{std.c.getpid()});
+    defer allocator.free(gz_name);
+    const gz_tmp = try Dir.path.join(allocator, &.{ cache_dir, gz_name });
     defer allocator.free(gz_tmp);
     defer Dir.deleteFileAbsolute(io, gz_tmp) catch {};
 
@@ -514,8 +540,9 @@ pub fn sync(
     const json_bytes = try decompressGzipFile(allocator, gz_tmp);
     defer allocator.free(json_bytes);
 
-    const idx_tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{idx_path});
+    const idx_tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ idx_path, std.c.getpid() });
     defer allocator.free(idx_tmp);
+    defer Dir.deleteFileAbsolute(io, idx_tmp) catch {};
     const built = try buildFromJson(allocator, json_bytes, now);
     defer allocator.free(built);
 
@@ -528,6 +555,8 @@ pub fn sync(
     try saveStamp(io, allocator, cache_dir, now, meta.etag, meta.last_modified);
     return .updated;
 }
+
+const max_aur_json_bytes: usize = 512 * 1024 * 1024;
 
 fn decompressGzipFile(allocator: Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
@@ -542,7 +571,11 @@ fn decompressGzipFile(allocator: Allocator, path: []const u8) ![]u8 {
         const n = c.gzread(gz, &chunk, chunk.len);
         if (n < 0) return error.GzipReadFailed;
         if (n == 0) break;
-        try out.appendSlice(allocator, chunk[0..@intCast(n)]);
+        const got: usize = @intCast(n);
+        if (got > max_aur_json_bytes or out.items.len > max_aur_json_bytes - got) {
+            return error.IndexTooLarge;
+        }
+        try out.appendSlice(allocator, chunk[0..got]);
     }
     return try out.toOwnedSlice(allocator);
 }

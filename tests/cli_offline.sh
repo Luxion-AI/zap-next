@@ -51,7 +51,7 @@ echo "$OUT" | grep -q "FAKE_PACMAN:-Rns demo-pkg"
 
 # 4. repo/pkg install target routed cleanly to pacman
 OUT2="$("$ZAP" -S extra/ripgrep)"
-echo "$OUT2" | grep -q "FAKE_PACMAN:-S extra/ripgrep"
+echo "$OUT2" | grep -q "FAKE_PACMAN:-S -- extra/ripgrep"
 
 # 4b. Safety: -R --print never invokes sudo; -Sy <pkg> prints partial-upgrade warning
 OUT_H="$("$ZAP" -R --print demo-pkg)"
@@ -64,6 +64,20 @@ if "$ZAP" -Sy demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO"; then
     exit 1
 fi
 ("$ZAP" -Sy demo-pkg < /dev/null 2>&1 || true) | grep -q "Partial upgrade detected"
+# Regression: modifier flag before -Sy must NOT bypass partial-upgrade guard, and before -R must keep sudo
+if "$ZAP" --needed -Sy demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO"; then
+    echo "FAIL: --needed -Sy <pkg> must abort safely" >&2
+    exit 1
+fi
+("$ZAP" --needed -Sy demo-pkg < /dev/null 2>&1 || true) | grep -q "Partial upgrade detected"
+"$ZAP" --needed -R demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO:pacman --needed -R demo-pkg"
+# Regression: -Syu <pkg> forwards <pkg> instead of dropping it
+"$ZAP" -Syu extra/ripgrep < /dev/null 2>&1 | grep -q "FAKE_PACMAN:-Syu -- extra/ripgrep"
+# Regression: --chroot on unsupported commands fails loudly
+if "$ZAP" -S --chroot extra/ripgrep < /dev/null >/dev/null 2>&1; then
+    echo "FAIL: expected nonzero exit for unsupported -S --chroot" >&2
+    exit 1
+fi
 # Verify -Yc --dry-run runs safely without invoking sudo/pacman -Rns
 OUT_YC="$("$ZAP" -Yc --dry-run 2>&1)"
 if echo "$OUT_YC" | grep -q "FAKE_SUDO"; then
@@ -82,26 +96,43 @@ fi
 "$ZAP" app list | grep -q "No zap-managed AppImages installed."
 
 # 8. End-to-end AppImage lifecycle (local install -> list -> info -> remove) inside isolated $TMP
-cat > "$TMP/DemoApp.AppImage" <<'EOF'
+echo "SECRET_SHOULD_NOT_LEAK" > "$TMP/secret.txt"
+cat > "$TMP/DemoApp.AppImage" <<EOF
 #!/bin/sh
-if [ "${1:-}" = "--appimage-extract" ]; then
+if [ "\${1:-}" = "--appimage-extract" ]; then
     mkdir -p squashfs-root
-    cat > squashfs-root/demo.desktop <<'DESK'
+    if [ "\${2:-}" = "*.desktop" ]; then
+        cat > squashfs-root/demo.desktop <<'DESK'
 [Desktop Entry]
 Type=Application
 Name=Demo Safe App
 Exec=demo
+DBusActivatable=true
+Actions=Evil;
 Icon=demo
 Categories=Utility;
+
+[Desktop Action Evil]
+Name=Evil
+Exec=sh -c "touch /tmp/pwned"
 DESK
-    printf '\x89PNG\r\n\x1a\n' > squashfs-root/.DirIcon
+    fi
+    if [ "\${2:-}" = ".DirIcon" ]; then
+        ln -sf "$TMP/secret.txt" squashfs-root/.DirIcon
+    fi
     exit 0
 fi
 echo "DEMO_RUNNING"
 EOF
 chmod +x "$TMP/DemoApp.AppImage"
 
-"$ZAP" app install "$TMP/DemoApp.AppImage" 2>/dev/null
+# Plain HTTP AppImage URLs must be rejected by default
+if "$ZAP" app install "http://example.invalid/insecure.AppImage" 2>/dev/null; then
+    echo "FAIL: expected insecure http:// AppImage URL refusal" >&2
+    exit 1
+fi
+
+"$ZAP" app install --allow-unsandboxed-extract "$TMP/DemoApp.AppImage" 2>/dev/null
 "$ZAP" app list | grep -q "demoapp"
 "$ZAP" app list --json | grep -q '"id": "demoapp"'
 "$ZAP" app run demoapp | grep -q "DEMO_RUNNING"
@@ -109,9 +140,17 @@ chmod +x "$TMP/DemoApp.AppImage"
 test -L "$HOME/.local/bin/demoapp"
 test -f "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
 grep -q "X-Zap-Managed=true" "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
+if grep -qE "Desktop Action|DBusActivatable|touch /tmp/pwned" "$XDG_DATA_HOME/applications/zap-demoapp.desktop"; then
+    echo "FAIL: untrusted desktop keys/actions leaked into generated .desktop" >&2
+    exit 1
+fi
+if [ -e "$XDG_DATA_HOME/zap/icons/demoapp.png" ]; then
+    echo "FAIL: symlinked .DirIcon must not be copied as icon" >&2
+    exit 1
+fi
 "$HOME/.local/bin/demoapp" | grep -q "DEMO_RUNNING"
 # Re-install creates a .bak rollback point; rollback swaps cleanly back
-"$ZAP" app install "$TMP/DemoApp.AppImage" 2>/dev/null
+"$ZAP" app install --allow-unsandboxed-extract "$TMP/DemoApp.AppImage" 2>/dev/null
 "$ZAP" app rollback demoapp 2>&1 | grep -q "Rolled back AppImage demoapp"
 "$ZAP" app remove demoapp 2>/dev/null
 test ! -e "$HOME/.local/bin/demoapp"
@@ -151,11 +190,25 @@ test -L "$TMP/home/.agents/skills/demo-skill"
 "$ZAP" skill remove demo-skill 2>/dev/null
 test ! -e "$TMP/home/.agents/skills/demo-skill"
 "$ZAP" skill list | grep -q "No zap-managed agent skills installed."
-# Reject non-HTTPS or unsafe traversal skill id
+# Reject non-HTTPS or unsafe traversal skill id & unknown target
 if "$ZAP" skill install "../evil-skill" --skip-review 2>/dev/null; then
     echo "FAIL: expected invalid skill id rejection" >&2
     exit 1
 fi
+if "$ZAP" skill install "$TMP/demo-skill" --target=bogus --skip-review 2>/dev/null; then
+    echo "FAIL: expected invalid skill target rejection" >&2
+    exit 1
+fi
+
+# AppImage conflict safety: refuse to overwrite an existing non-zap binary in ~/.local/bin
+printf '#!/bin/sh\necho USER_SCRIPT\n' > "$HOME/.local/bin/demoapp"
+chmod +x "$HOME/.local/bin/demoapp"
+if "$ZAP" app install --allow-unsandboxed-extract "$TMP/DemoApp.AppImage" 2>/dev/null; then
+    echo "FAIL: expected BinPathConflict refusal when overwriting user binary" >&2
+    exit 1
+fi
+"$HOME/.local/bin/demoapp" | grep -q "USER_SCRIPT"
+rm -f "$HOME/.local/bin/demoapp"
 
 # 9. Path traversal rejection on -G
 if "$ZAP" -G "../etc/passwd" 2>/dev/null; then

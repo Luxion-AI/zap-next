@@ -11,11 +11,14 @@ const Config = @import("Config.zig");
 const Alpm = @import("Alpm.zig");
 const AlpmCache = @import("AlpmCache.zig");
 const AurIndex = @import("AurIndex.zig");
+const AurHotIndex = @import("AurHotIndex.zig");
 const BuildOverlay = @import("BuildOverlay.zig");
 const AppImage = @import("AppImage.zig");
 const News = @import("News.zig");
 const Downgrade = @import("Downgrade.zig");
 const Audit = @import("Audit.zig");
+const PkgbuildGuard = @import("PkgbuildGuard.zig");
+const Preflight = @import("Preflight.zig");
 const Skill = @import("Skill.zig");
 const SudoLoop = @import("SudoLoop.zig");
 const Pacman = @import("Pacman.zig");
@@ -216,7 +219,7 @@ pub fn main(init: std.process.Init) !u8 {
             };
             defer cfg.deinit(allocator);
             applyCliOverrides(&cfg, &args);
-            commands.runStats(allocator, io, init.environ_map, &cfg, args.json, pal, stdout) catch |err| {
+            commands.runStats(allocator, io, init.environ_map, &cfg, args.json, args.deep, pal, stdout) catch |err| {
                 try printCaughtError(stderr, err);
                 exit_code = 1;
             };
@@ -476,7 +479,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             };
             defer cfg.deinit(allocator);
-            runGetPkgbuild(allocator, io, init.environ_map, &cfg, &args, stdout, stderr) catch |err| {
+            runGetPkgbuild(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr) catch |err| {
                 try printCaughtError(stderr, err);
                 exit_code = 1;
             };
@@ -502,6 +505,11 @@ pub fn main(init: std.process.Init) !u8 {
             };
             defer cfg.deinit(allocator);
             applyCliOverrides(&cfg, &args);
+            if (args.use_chroot) {
+                try stderr.writeAll("zap: --chroot is currently only supported with `zap -Bi [dir]`.\n");
+                try stderr.flush();
+                return 1;
+            }
             if (args.dry_run) {
                 var preview_args = args;
                 preview_args.filter_aur = true;
@@ -527,11 +535,30 @@ pub fn main(init: std.process.Init) !u8 {
             };
             defer cfg.deinit(allocator);
             applyCliOverrides(&cfg, &args);
+            if (args.use_chroot) {
+                try stderr.writeAll("zap: --chroot is currently only supported with `zap -Bi [dir]`.\n");
+                try stderr.flush();
+                return 1;
+            }
             if (args.dry_run) {
                 try runUpgradePreview(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr);
             } else {
+                if (Preflight.warnIfPacmanLocked(io, pal, stderr)) return 1;
+                _ = Preflight.checkDiskSpace(allocator, "/", 1024, pal, stderr);
+                _ = Preflight.checkDiskSpace(allocator, "/var/cache/pacman/pkg", 512, pal, stderr);
                 if (!args.quiet and c.geteuid() != 0) {
                     News.printUnreadBanner(allocator, io, &cfg, pal, stderr);
+                    var core_pending: usize = 0;
+                    if (openAlpmCache(allocator, io, &cfg, false, stderr)) |ac_val| {
+                        var ac = ac_val;
+                        defer ac.deinit();
+                        for (ac.local_records) |*rec| {
+                            const lv: AlpmCache.LocalView = .{ .cache = &ac, .rec = rec };
+                            if (lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
+                            if (lv.syncNewVersion() != null and ui.isCriticalPkg(lv.name())) core_pending += 1;
+                        }
+                    } else |_| {}
+                    Preflight.preUpgradeSnapshotNotice(allocator, io, init.environ_map, cfg.sudoProgram(), core_pending, args.noconfirm, pal, stderr);
                 }
                 const pac_rc = runPacmanUpgrade(allocator, io, init.environ_map, &cfg, &args) catch 1;
                 if (pac_rc != 0) {
@@ -576,7 +603,7 @@ fn runBgRefreshIndex(allocator: std.mem.Allocator, io: Io, cfg: *const Config) v
     var lock_file = Dir.createFileAbsolute(io, lock_path, .{}) catch return;
     defer lock_file.close(io);
     if (c.flock(lock_file.handle, c.LOCK_EX | c.LOCK_NB) != 0) return;
-    _ = AurIndex.sync(allocator, io, cfg.cache_dir, true, cfg.cache_ttl_secs) catch {};
+    _ = AurIndex.syncAssumingLocked(allocator, io, cfg.cache_dir, true, cfg.cache_ttl_secs) catch {};
 }
 
 fn triggerBackgroundIndexRefresh(
@@ -655,7 +682,7 @@ fn openAlpmCache(
     stderr: *Io.Writer,
 ) !AlpmCache {
     const t = Timer.start(timings);
-    const cache = try AlpmCache.openOrBuild(allocator, io, cfg.cache_dir, cfg.repos.items);
+    const cache = try AlpmCache.openOrBuildAt(allocator, io, cfg.cache_dir, cfg.dbPath(), cfg.logFile(), cfg.repos.items);
     t.report(stderr, "alpm_cache_mmap");
     return cache;
 }
@@ -728,58 +755,123 @@ fn runSearch(
     }
 
     if (show_aur) {
-        var idx = try ensureAurIndex(allocator, io, environ_map, cfg, args.refresh_index, args.timings, stderr);
-        defer idx.deinit();
-        const t = Timer.start(args.timings);
-        const hits = try idx.searchTokensSorted(allocator, tokens, args.limit, args.sort_mode);
-        defer allocator.free(hits);
-        t.report(stderr, "aur_index_simd_search");
-        for (hits) |h| {
-            if (args.json) {
-                if (!json_first) try stdout.writeByte(',');
-                json_first = false;
-                try stdout.writeAll("{\"source\":\"aur\",\"repo\":\"aur\",\"name\":");
-                try writeJsonStr(stdout, h.pkg.name());
-                try stdout.writeAll(",\"version\":");
-                try writeJsonStr(stdout, h.pkg.version());
-                try stdout.print(",\"votes\":{d},\"popularity\":{d:.2},\"out_of_date\":{},\"orphan\":{},\"description\":", .{
-                    h.pkg.rec.num_votes,
-                    h.pkg.rec.popularity,
-                    h.pkg.rec.out_of_date > 0,
-                    h.pkg.maintainer().len == 0,
-                });
-                try writeJsonStr(stdout, h.pkg.description());
-                try stdout.writeByte('}');
-                continue;
+        // Fast path: compact `aur-hot.idx` (~18-20 MB vs 88 MB `aur.idx`), skipping deps/provides/urls.
+        var hot_opt: ?AurHotIndex = null;
+        defer if (hot_opt) |*hi| hi.deinit();
+        if (!args.refresh_index) {
+            if (AurHotIndex.peekAurIndexGenUnix(io, allocator, cfg.cache_dir)) |gen_unix| {
+                hot_opt = AurHotIndex.openIfFresh(io, allocator, cfg.cache_dir, gen_unix) catch null;
             }
-            if (args.quiet) {
-                try stdout.print("{s}\n", .{h.pkg.name()});
-                continue;
-            }
-            try stdout.print("{s}aur/{s}", .{ pal.blue, pal.reset });
-            try ui.writeHighlighted(stdout, pal, pal.bold, h.pkg.name(), tokens);
-            try stdout.print(" {s}{s}{s} {s}(+{d} {d:.2}){s}", .{
-                pal.green, h.pkg.version(),     pal.reset,
-                pal.dim,   h.pkg.rec.num_votes, h.pkg.rec.popularity,
-                pal.reset,
-            });
-            if (h.pkg.rec.out_of_date > 0) {
-                try stdout.print(" {s}[out-of-date]{s}", .{ pal.yellow, pal.reset });
-            }
-            if (h.pkg.maintainer().len == 0) {
-                try stdout.print(" {s}[orphan]{s}", .{ pal.red, pal.reset });
-            }
-            if (alpm_cache.installedVersion(h.pkg.name())) |ver| {
-                const upgradable = Alpm.isNewerThan(allocator, h.pkg.version(), ver) catch false;
-                if (upgradable) {
-                    try stdout.print(" {s}[installed: {s} -> {s}]{s}", .{ pal.yellow, ver, h.pkg.version(), pal.reset });
-                } else {
-                    try stdout.print(" {s}[installed: {s}]{s}", .{ pal.cyan, ver, pal.reset });
+        }
+        if (hot_opt == null) {
+            var idx = try ensureAurIndex(allocator, io, environ_map, cfg, args.refresh_index, args.timings, stderr);
+            defer idx.deinit();
+            AurHotIndex.buildFromAurIndex(io, allocator, cfg.cache_dir, &idx) catch {};
+            hot_opt = AurHotIndex.openIfFresh(io, allocator, cfg.cache_dir, idx.header.generated_unix) catch null;
+            if (hot_opt == null) {
+                const t = Timer.start(args.timings);
+                const hits = try idx.searchTokensSorted(allocator, tokens, args.limit, args.sort_mode);
+                defer allocator.free(hits);
+                t.report(stderr, "aur_index_simd_search");
+                for (hits) |h| {
+                    if (args.json) {
+                        if (!json_first) try stdout.writeByte(',');
+                        json_first = false;
+                        try stdout.writeAll("{\"source\":\"aur\",\"repo\":\"aur\",\"name\":");
+                        try writeJsonStr(stdout, h.pkg.name());
+                        try stdout.writeAll(",\"version\":");
+                        try writeJsonStr(stdout, h.pkg.version());
+                        try stdout.print(",\"votes\":{d},\"popularity\":{d:.2},\"out_of_date\":{},\"orphan\":{},\"description\":", .{
+                            h.pkg.rec.num_votes,
+                            h.pkg.rec.popularity,
+                            h.pkg.rec.out_of_date > 0,
+                            h.pkg.maintainer().len == 0,
+                        });
+                        try writeJsonStr(stdout, h.pkg.description());
+                        try stdout.writeByte('}');
+                        continue;
+                    }
+                    if (args.quiet) {
+                        try stdout.print("{s}\n", .{h.pkg.name()});
+                        continue;
+                    }
+                    try stdout.print("{s}aur/{s}", .{ pal.blue, pal.reset });
+                    try ui.writeHighlighted(stdout, pal, pal.bold, h.pkg.name(), tokens);
+                    try stdout.print(" {s}{s}{s} {s}(+{d} {d:.2}){s}", .{
+                        pal.green, h.pkg.version(),     pal.reset,
+                        pal.dim,   h.pkg.rec.num_votes, h.pkg.rec.popularity,
+                        pal.reset,
+                    });
+                    if (h.pkg.rec.out_of_date > 0) try stdout.print(" {s}[out-of-date]{s}", .{ pal.yellow, pal.reset });
+                    if (h.pkg.maintainer().len == 0) try stdout.print(" {s}[orphan]{s}", .{ pal.red, pal.reset });
+                    if (alpm_cache.installedVersion(h.pkg.name())) |ver| {
+                        const upgradable = Alpm.isNewerThan(allocator, h.pkg.version(), ver) catch false;
+                        if (upgradable) {
+                            try stdout.print(" {s}[installed: {s} -> {s}]{s}", .{ pal.yellow, ver, h.pkg.version(), pal.reset });
+                        } else {
+                            try stdout.print(" {s}[installed: {s}]{s}", .{ pal.cyan, ver, pal.reset });
+                        }
+                    }
+                    try stdout.writeAll("\n    ");
+                    try ui.writeHighlighted(stdout, pal, pal.dim, h.pkg.description(), tokens);
+                    try stdout.writeByte('\n');
                 }
             }
-            try stdout.writeAll("\n    ");
-            try ui.writeHighlighted(stdout, pal, pal.dim, h.pkg.description(), tokens);
-            try stdout.writeByte('\n');
+        }
+        if (hot_opt) |*hot| {
+            // Trigger background refresh if aur.idx stamp is stale (without mapping the 88 MB index!).
+            var stamp = AurIndex.loadStamp(io, allocator, cfg.cache_dir);
+            defer stamp.deinit(allocator);
+            if (!args.refresh_index and (stamp.checked_unix == 0 or AurIndex.nowUnix() - stamp.checked_unix >= cfg.cache_ttl_secs)) {
+                triggerBackgroundIndexRefresh(io, environ_map);
+            }
+            const t = Timer.start(args.timings);
+            const hits = try hot.searchTokensSorted(allocator, tokens, args.limit, args.sort_mode);
+            defer allocator.free(hits);
+            t.report(stderr, "aur_hot_simd_search");
+            for (hits) |h| {
+                if (args.json) {
+                    if (!json_first) try stdout.writeByte(',');
+                    json_first = false;
+                    try stdout.writeAll("{\"source\":\"aur\",\"repo\":\"aur\",\"name\":");
+                    try writeJsonStr(stdout, h.pkg.name());
+                    try stdout.writeAll(",\"version\":");
+                    try writeJsonStr(stdout, h.pkg.version());
+                    try stdout.print(",\"votes\":{d},\"popularity\":{d:.2},\"out_of_date\":{},\"orphan\":{},\"description\":", .{
+                        h.pkg.rec.num_votes,
+                        h.pkg.rec.popularity,
+                        h.pkg.rec.out_of_date > 0,
+                        h.pkg.isOrphan(),
+                    });
+                    try writeJsonStr(stdout, h.pkg.description());
+                    try stdout.writeByte('}');
+                    continue;
+                }
+                if (args.quiet) {
+                    try stdout.print("{s}\n", .{h.pkg.name()});
+                    continue;
+                }
+                try stdout.print("{s}aur/{s}", .{ pal.blue, pal.reset });
+                try ui.writeHighlighted(stdout, pal, pal.bold, h.pkg.name(), tokens);
+                try stdout.print(" {s}{s}{s} {s}(+{d} {d:.2}){s}", .{
+                    pal.green, h.pkg.version(),     pal.reset,
+                    pal.dim,   h.pkg.rec.num_votes, h.pkg.rec.popularity,
+                    pal.reset,
+                });
+                if (h.pkg.rec.out_of_date > 0) try stdout.print(" {s}[out-of-date]{s}", .{ pal.yellow, pal.reset });
+                if (h.pkg.isOrphan()) try stdout.print(" {s}[orphan]{s}", .{ pal.red, pal.reset });
+                if (alpm_cache.installedVersion(h.pkg.name())) |ver| {
+                    const upgradable = Alpm.isNewerThan(allocator, h.pkg.version(), ver) catch false;
+                    if (upgradable) {
+                        try stdout.print(" {s}[installed: {s} -> {s}]{s}", .{ pal.yellow, ver, h.pkg.version(), pal.reset });
+                    } else {
+                        try stdout.print(" {s}[installed: {s}]{s}", .{ pal.cyan, ver, pal.reset });
+                    }
+                }
+                try stdout.writeAll("\n    ");
+                try ui.writeHighlighted(stdout, pal, pal.dim, h.pkg.description(), tokens);
+                try stdout.writeByte('\n');
+            }
         }
     }
 
@@ -953,6 +1045,7 @@ fn runInteractive(
         try cmd.append(allocator, "-S");
         if (args.needed) try cmd.append(allocator, "--needed");
         if (args.noconfirm) try cmd.append(allocator, "--noconfirm");
+        try cmd.append(allocator, "--");
         try cmd.appendSlice(allocator, repo_pkgs.items);
         const rc = try runPacman(allocator, io, environ_map, cfg.sudoProgram(), cmd.items, true);
         if (rc != 0) return error.NonzeroStatus;
@@ -1222,6 +1315,23 @@ fn runUpgradePreview(
         }
     }
 
+    // Launch AppImage GitHub Release check concurrently with AUR RPC check using a thread-safe allocator.
+    const AppThreadCtx = struct {
+        io_h: Io,
+        env_h: *const std.process.Environ.Map,
+        cfg_h: *const Config,
+        result: ?[]AppImage.PendingUpdate = null,
+        fn run(ctx: *@This()) void {
+            ctx.result = AppImage.checkPendingUpdates(std.heap.page_allocator, ctx.io_h, ctx.env_h, ctx.cfg_h) catch null;
+        }
+    };
+    var app_ctx: AppThreadCtx = .{ .io_h = io, .env_h = environ_map, .cfg_h = cfg };
+    var app_thread: ?std.Thread = if (cfg.appimage_upgrade or args.filter_appimage)
+        std.Thread.spawn(.{}, AppThreadCtx.run, .{&app_ctx}) catch null
+    else
+        null;
+    defer if (app_thread) |t| t.join();
+
     if (!args.filter_repo) {
         var foreign_names: std.ArrayList([]const u8) = .empty;
         for (alpm_cache.local_records) |*rec| {
@@ -1265,31 +1375,39 @@ fn runUpgradePreview(
         }
     }
 
-    if (cfg.appimage_upgrade or args.filter_appimage) {
-        if (AppImage.checkPendingUpdates(allocator, io, environ_map, cfg)) |app_ups| {
-            defer {
-                for (app_ups) |*u| u.deinit(allocator);
-                allocator.free(app_ups);
-            }
-            for (app_ups) |u| {
-                if (app_n == 0) try ui.section(stdout, pal, "AppImage Updates");
-                app_n += 1;
-                try stdout.print("  {s}{s:<30}{s} {s} -> {s}{s}{s} {s}[APP]{s}\n", .{
-                    pal.bold, u.id, pal.reset, u.old_version, pal.green, u.new_version, pal.reset, pal.magenta, pal.reset,
-                });
-            }
-        } else |_| {}
+    if (app_thread) |t| {
+        t.join();
+        app_thread = null;
+    }
+    if (app_ctx.result) |app_ups| {
+        defer {
+            for (app_ups) |*u| u.deinit(std.heap.page_allocator);
+            std.heap.page_allocator.free(app_ups);
+        }
+        for (app_ups) |u| {
+            if (app_n == 0) try ui.section(stdout, pal, "AppImage Updates");
+            app_n += 1;
+            try stdout.print("  {s}{s:<30}{s} {s} -> {s}{s}{s} {s}[APP]{s}\n", .{
+                pal.bold, u.id, pal.reset, u.old_version, pal.green, u.new_version, pal.reset, pal.magenta, pal.reset,
+            });
+        }
     }
 
     var l1_buf: [112]u8 = undefined;
     var l2_buf: [96]u8 = undefined;
+    var l3_buf: [96]u8 = undefined;
     const l1 = std.fmt.bufPrint(&l1_buf, "Pending: {d} repo · {d} AUR · {d} AppImage ({d} total)", .{ repo_n, aur_n, app_n, repo_n + aur_n + app_n }) catch "";
     const l2 = if (core_n > 0)
         std.fmt.bufPrint(&l2_buf, "Notice : {d} [CORE] package(s) — reboot advised after upgrade", .{core_n}) catch ""
     else
         "Status : No core reboot-sensitive packages pending";
     try stdout.writeByte('\n');
-    try ui.boxFooter(stdout, pal, core_n == 0, if (repo_n + aur_n + app_n == 0) "System Up to Date" else "Preview Complete", &.{ l1, l2 });
+    if (Audit.cachedSummary(allocator, io, cfg)) |cve_n| {
+        const l3 = std.fmt.bufPrint(&l3_buf, "Audit  : {d} cached Arch CVE advisory match(es)", .{cve_n}) catch "";
+        try ui.boxFooter(stdout, pal, core_n == 0 and cve_n == 0, if (repo_n + aur_n + app_n == 0) "System Up to Date" else "Preview Complete", &.{ l1, l2, l3 });
+    } else {
+        try ui.boxFooter(stdout, pal, core_n == 0, if (repo_n + aur_n + app_n == 0) "System Up to Date" else "Preview Complete", &.{ l1, l2 });
+    }
 }
 
 fn runListUpdates(
@@ -1452,7 +1570,7 @@ fn runCleanCache(
         0;
 
     if (args.clean_all) {
-        for ([_][]const u8{ "aur.idx", "aur.idx.stamp", "alpm.idx", "makepkg.zap.conf", "arch-news.xml", "security-all.json" }) |fname| {
+        for ([_][]const u8{ "aur.idx", "aur-hot.idx", "aur.idx.stamp", "alpm.idx", "makepkg.zap.conf", "arch-news.xml", "security-all.json", "stats-cache.json" }) |fname| {
             const p = try Dir.path.join(allocator, &.{ cfg.cache_dir, fname });
             defer allocator.free(p);
             Dir.deleteFileAbsolute(io, p) catch {};
@@ -1482,7 +1600,7 @@ fn cleanStaleDownloadTmps(allocator: std.mem.Allocator, io: Io, cache_dir: []con
     defer dir.close(io);
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
-        if (mem.startsWith(u8, entry.name, "appimage-dl") and mem.endsWith(u8, entry.name, ".tmp")) {
+        if ((mem.startsWith(u8, entry.name, "appimage-dl") or mem.startsWith(u8, entry.name, "skill-dl")) and mem.endsWith(u8, entry.name, ".tmp")) {
             const full = Dir.path.join(allocator, &.{ cache_dir, entry.name }) catch continue;
             defer allocator.free(full);
             Dir.deleteFileAbsolute(io, full) catch {};
@@ -1535,6 +1653,7 @@ fn runCleanOrphans(
     var cmd: std.ArrayList([]const u8) = .empty;
     try cmd.append(allocator, "-Rns");
     if (args.noconfirm) try cmd.append(allocator, "--noconfirm");
+    try cmd.append(allocator, "--");
     try cmd.appendSlice(allocator, orphans.items);
     return try runPacman(allocator, io, environ_map, cfg.sudoProgram(), cmd.items, true);
 }
@@ -1545,6 +1664,7 @@ fn runGetPkgbuild(
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     args: *const Args,
+    pal: ui.Palette,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !void {
@@ -1572,6 +1692,7 @@ fn runGetPkgbuild(
 
             const is_tty = c.isatty(std.posix.STDOUT_FILENO) != 0;
             if (is_tty and !args.raw_output) {
+                _ = PkgbuildGuard.printWarningsForText(allocator, base, resp.body, pal, stderr);
                 if (std.process.spawn(io, .{
                     .argv = &.{ "bat", "--paging=never", "--style=plain", "--language=bash" },
                     .environ_map = environ_map,
@@ -1597,6 +1718,7 @@ fn runGetPkgbuild(
             defer resp.deinit(allocator);
             if (resp.meta.status != 200) return error.HttpErrorStatus;
 
+            try Snapshot.validateArchive(allocator, resp.body);
             const dest = try std.fmt.allocPrint(allocator, "{s}", .{base});
             defer allocator.free(dest);
             const existing_pb = try Dir.path.join(allocator, &.{ dest, "PKGBUILD" });
@@ -1607,8 +1729,12 @@ fn runGetPkgbuild(
                     return error.AlreadyExists;
                 } else |_| {}
             }
-            try Dir.cwd().createDirPath(io, dest);
-            var dir = try Dir.cwd().openDir(io, dest, .{});
+            if (Dir.cwd().statFile(io, dest, .{ .follow_symlinks = false })) |st| {
+                if (st.kind != .directory) return error.InvalidDestination;
+            } else |_| {
+                try Dir.cwd().createDirPath(io, dest);
+            }
+            var dir = try Dir.cwd().openDir(io, dest, .{ .follow_symlinks = false });
             defer dir.close(io);
             try dir.writeFile(io, .{ .sub_path = ".snap.tar.gz", .data = resp.body });
             defer dir.deleteFile(io, ".snap.tar.gz") catch {};
@@ -1628,6 +1754,11 @@ fn runInstall(
     _: *Io.Writer,
     stderr: *Io.Writer,
 ) !void {
+    if (args.use_chroot) {
+        try stderr.writeAll("zap: --chroot is currently only supported with `zap -Bi [dir]`.\n");
+        try stderr.flush();
+        return error.UnsupportedFlag;
+    }
     if (args.has_custom_db) {
         const rc = try runPacman(allocator, io, environ_map, cfg.sudoProgram(), args.raw_args.items, true);
         if (rc != 0) return error.NonzeroStatus;
@@ -1671,6 +1802,7 @@ fn runInstall(
         try cmd.append(allocator, "-S");
         if (args.needed) try cmd.append(allocator, "--needed");
         if (args.noconfirm) try cmd.append(allocator, "--noconfirm");
+        try cmd.append(allocator, "--");
         try cmd.appendSlice(allocator, repo_targets.items);
         const rc = try runPacman(allocator, io, environ_map, cfg.sudoProgram(), cmd.items, true);
         if (rc != 0) return error.NonzeroStatus;
@@ -1683,7 +1815,10 @@ fn runInstall(
         try runAurInstallOrUpdate(allocator, io, environ_map, cfg, args, aur_targets.items, ui.Palette.init(useColor(environ_map)), stderr);
     }
     for (app_targets.items) |t| {
-        try AppImage.install(allocator, io, environ_map, cfg, t, stderr);
+        try AppImage.installWithOptions(allocator, io, environ_map, cfg, t, .{
+            .allow_http = args.allow_insecure_http,
+            .allow_unsandboxed_extract = args.allow_unsandboxed_extract,
+        }, stderr);
     }
 }
 
@@ -1708,25 +1843,24 @@ fn runAurInstallOrUpdate(
     pacman.ignore_pkgs = cfg.ignore_pkg.items;
     pacman.sudo_program = cfg.sudoProgram();
 
-    const overlay_label = if (pkg_list.len == 1) pkg_list[0] else "batch";
-    var overlay = BuildOverlay.writeOverlay(allocator, io, cfg, overlay_label) catch null;
+    pacman.tmpfs_cfg = cfg;
+    var overlay = BuildOverlay.writeOverlayOpt(allocator, io, cfg, null) catch null;
     defer if (overlay) |*ov| ov.deinit(allocator);
     if (overlay) |ov| {
         pacman.makepkg_conf = ov.conf_path;
-        pacman.fast_build_dir = ov.build_dir;
-        if (ov.used_tmpfs or ov.used_fast_pkg) {
+        if (cfg.use_tmpfs or ov.used_fast_pkg) {
             try stderr.print("{s}::{s} Build tuning: PKGEXT={s}, tmpfs={s}\n", .{
                 pal.blue,
                 pal.reset,
                 if (ov.used_fast_pkg) ".pkg.tar" else "default",
-                if (ov.used_tmpfs) "on" else "off",
+                if (cfg.use_tmpfs) "per-pkg" else "off",
             });
             try stderr.flush();
         }
     }
 
     var sudo_loop = SudoLoop.start(io, environ_map, cfg.sudoProgram());
-    sudo_loop.begin();
+    if (cfg.sudo_loop) sudo_loop.begin();
     defer sudo_loop.stop();
 
     try pacman.installOrUpdate(pkg_list);
@@ -1746,7 +1880,7 @@ fn runSkill(
         .help => {
             try stdout.writeAll(
                 \\usage: zap skill <sync|search|install|list|info|scan|update|rollback|remove|doctor> [args...]
-                \\  options: --target=<agents|gemini|claude|all>  --skip-review  --noconfirm  --json  -q
+                \\  options: --target=<agents|gemini|opencode|claude|all>  --skip-review  --noconfirm  --json  -q
                 \\
             );
             return 0;
@@ -1848,7 +1982,10 @@ fn runApp(
         .install => {
             if (args.pkgs.items.len == 0) return error.MissingAppImageSource;
             for (args.pkgs.items) |src| {
-                try AppImage.install(allocator, io, environ_map, cfg, src, stderr);
+                try AppImage.installWithOptions(allocator, io, environ_map, cfg, src, .{
+                    .allow_http = args.allow_insecure_http,
+                    .allow_unsandboxed_extract = args.allow_unsandboxed_extract,
+                }, stderr);
             }
         },
         .list => try AppImage.listFormatted(allocator, io, cfg, args.quiet, args.json, pal, stdout),
@@ -1904,6 +2041,10 @@ fn runPacmanUpgrade(
             i += 1;
             try cmd.append(allocator, args.raw_args.items[i]);
         }
+    }
+    if (args.pkgs.items.len > 0) {
+        try cmd.append(allocator, "--");
+        try cmd.appendSlice(allocator, args.pkgs.items);
     }
     return try runPacman(allocator, io, environ_map, cfg.sudoProgram(), cmd.items, true);
 }
@@ -1970,32 +2111,72 @@ fn restoreForegroundGroup(stdin_fd: std.posix.fd_t, original_fg: ?std.posix.pid_
     std.posix.sigaction(std.posix.SIG.TTOU, &old_act, null);
 }
 
-fn isPartialUpgrade(args: []const []const u8) bool {
-    if (args.len < 2) return false;
-    const first = args[0];
-    const is_sy = mem.eql(u8, first, "-Sy") or mem.eql(u8, first, "-Syy");
-    if (!is_sy) return false;
-    for (args[1..]) |a| {
-        if (a.len > 0 and a[0] != '-') return true;
+fn takesValueFlag(flag: []const u8) bool {
+    return mem.eql(u8, flag, "--ignore") or mem.eql(u8, flag, "--ignoregroup") or
+        mem.eql(u8, flag, "--overwrite") or mem.eql(u8, flag, "--assume-installed") or
+        mem.eql(u8, flag, "--hookdir") or mem.eql(u8, flag, "--cachedir") or
+        mem.eql(u8, flag, "--dbpath") or mem.eql(u8, flag, "--root") or
+        mem.eql(u8, flag, "--config") or mem.eql(u8, flag, "--logfile") or
+        mem.eql(u8, flag, "--gpgdir") or mem.eql(u8, flag, "--arch") or
+        mem.eql(u8, flag, "--color") or mem.eql(u8, flag, "--print-format");
+}
+
+fn findPacmanOpFlag(args: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (mem.eql(u8, a, "--")) break;
+        if (takesValueFlag(a)) {
+            i += 1;
+            continue;
+        }
+        if (a.len >= 2 and a[0] == '-' and a[1] != '-') return a;
     }
-    return false;
+    return null;
+}
+
+fn isPartialUpgrade(args: []const []const u8) bool {
+    var saw_sy = false;
+    var has_target = false;
+    var after_dd = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!after_dd and mem.eql(u8, a, "--")) {
+            after_dd = true;
+            continue;
+        }
+        if (!after_dd and takesValueFlag(a)) {
+            i += 1;
+            continue;
+        }
+        if (!after_dd and (mem.eql(u8, a, "-Sy") or mem.eql(u8, a, "-Syy"))) {
+            saw_sy = true;
+            continue;
+        }
+        if (after_dd or (a.len > 0 and a[0] != '-')) {
+            has_target = true;
+        }
+    }
+    return saw_sy and has_target;
 }
 
 fn pacmanNeedsRoot(args: []const []const u8) bool {
     if (args.len == 0) return false;
     for (args) |a| {
+        if (mem.eql(u8, a, "--")) break;
         if (mem.eql(u8, a, "-h") or mem.eql(u8, a, "--help") or
             mem.eql(u8, a, "-V") or mem.eql(u8, a, "--version") or
             mem.eql(u8, a, "-p") or mem.eql(u8, a, "--print") or
             mem.startsWith(u8, a, "--print-format")) return false;
     }
-    const first = args[0];
-    if (mem.eql(u8, first, "-Ss") or mem.eql(u8, first, "-Si") or
-        mem.eql(u8, first, "-Sg") or mem.eql(u8, first, "-Sl") or
-        mem.eql(u8, first, "-Sp") or mem.startsWith(u8, first, "-Q") or
-        mem.startsWith(u8, first, "-F")) return false;
-    return mem.startsWith(u8, first, "-S") or mem.startsWith(u8, first, "-R") or
-        mem.startsWith(u8, first, "-U") or mem.startsWith(u8, first, "-D");
+    const op = findPacmanOpFlag(args) orelse return false;
+    if (mem.eql(u8, op, "-Ss") or mem.eql(u8, op, "-Si") or
+        mem.eql(u8, op, "-Sg") or mem.eql(u8, op, "-Sl") or
+        mem.eql(u8, op, "-Sp") or mem.startsWith(u8, op, "-Q") or
+        mem.startsWith(u8, op, "-F")) return false;
+    return mem.startsWith(u8, op, "-S") or mem.startsWith(u8, op, "-R") or
+        mem.startsWith(u8, op, "-U") or mem.startsWith(u8, op, "-D");
 }
 
 fn printCaughtError(stderr: *Io.Writer, err: anyerror) !void {
@@ -2090,10 +2271,15 @@ test "safety guards: pacmanNeedsRoot and isPartialUpgrade" {
     try testing.expect(!pacmanNeedsRoot(&.{ "-Qi", "pacman" }));
     try testing.expect(pacmanNeedsRoot(&.{ "-S", "ripgrep" }));
     try testing.expect(pacmanNeedsRoot(&.{"-Syu"}));
+    try testing.expect(pacmanNeedsRoot(&.{ "--needed", "-R", "ripgrep" }));
+    try testing.expect(!pacmanNeedsRoot(&.{ "--needed", "-Qs", "ripgrep" }));
 
     try testing.expect(isPartialUpgrade(&.{ "-Sy", "ripgrep" }));
+    try testing.expect(isPartialUpgrade(&.{ "--needed", "-Sy", "ripgrep" }));
+    try testing.expect(isPartialUpgrade(&.{ "--noconfirm", "-Syy", "foo" }));
     try testing.expect(isPartialUpgrade(&.{ "-Syy", "foo" }));
     try testing.expect(!isPartialUpgrade(&.{"-Sy"}));
+    try testing.expect(!isPartialUpgrade(&.{ "-Sy", "--ignore", "linux" }));
     try testing.expect(!isPartialUpgrade(&.{ "-Syu", "ripgrep" }));
     try testing.expect(!isPartialUpgrade(&.{ "-Sy", "--noconfirm" }));
 }

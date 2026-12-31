@@ -13,6 +13,8 @@ app_action: AppAction = .help,
 skill_action: SkillAction = .help,
 skill_target: ?[]const u8 = null,
 skip_review: bool = false,
+allow_insecure_http: bool = false,
+allow_unsandboxed_extract: bool = false,
 pkgs: std.ArrayList([]const u8) = .empty,
 raw_args: std.ArrayList([]const u8) = .empty,
 
@@ -35,6 +37,7 @@ quiet: bool = false,
 json: bool = false,
 dry_run: bool = false,
 raw_output: bool = false,
+deep: bool = false,
 print_pkgbuild: bool = false,
 clean_all: bool = false, // -Scc vs -Sc
 mark_read: bool = false, // zap news --mark-read
@@ -179,6 +182,10 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
                 self.json = true;
             } else if (self.app_action != .run and (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet"))) {
                 self.quiet = true;
+            } else if (self.app_action != .run and mem.eql(u8, a, "--allow-insecure-http")) {
+                self.allow_insecure_http = true;
+            } else if (self.app_action != .run and mem.eql(u8, a, "--allow-unsandboxed-extract")) {
+                self.allow_unsandboxed_extract = true;
             } else {
                 try self.pkgs.append(self.allocator, a);
             }
@@ -509,6 +516,7 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
 fn parseSimpleModifiers(self: *Args, rest: []const []const u8) void {
     for (rest) |a| {
         if (mem.eql(u8, a, "--json")) self.json = true;
+        if (mem.eql(u8, a, "--deep")) self.deep = true;
         if (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet")) self.quiet = true;
         if (mem.eql(u8, a, "--no-tmpfs")) self.no_tmpfs = true;
         if (mem.eql(u8, a, "--no-fast-pkg")) self.no_fast_pkg = true;

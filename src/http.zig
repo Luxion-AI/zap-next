@@ -16,6 +16,7 @@ extern fn zap_curl_get(
     extra_header: ?[*:0]const u8,
     timeout_secs: c_long,
     max_bytes: usize,
+    https_only: c_int,
     out_data: *?[*]u8,
     out_len: *usize,
     out_status: *c_long,
@@ -33,7 +34,9 @@ extern fn zap_curl_download(
     extra_header: ?[*:0]const u8,
     resume_from: i64,
     timeout_secs: c_long,
+    max_bytes: usize,
     show_progress: c_int,
+    https_only: c_int,
     out_status: *c_long,
     out_etag: [*]u8,
     etag_cap: usize,
@@ -47,6 +50,7 @@ extern fn zap_curl_head(
     if_modified_since: ?[*:0]const u8,
     extra_header: ?[*:0]const u8,
     timeout_secs: c_long,
+    https_only: c_int,
     out_status: *c_long,
     out_etag: [*]u8,
     etag_cap: usize,
@@ -83,6 +87,7 @@ pub fn ensureInit() void {
 
 pub const Error = Allocator.Error || error{
     CurlFailed,
+    Timeout,
     ResponseTooLarge,
     FileOpenFailed,
     HttpNotFound,
@@ -122,6 +127,7 @@ pub const Options = struct {
     max_bytes: usize = 64 * 1024 * 1024,
     resume_from: i64 = 0,
     show_progress: bool = false,
+    allow_http: bool = false,
 };
 
 fn dupeOptZ(allocator: Allocator, opt: ?[]const u8) Allocator.Error!?[:0]u8 {
@@ -161,6 +167,7 @@ pub fn get(allocator: Allocator, url: []const u8, opts: Options) Error!Response 
         optPtr(extra_in),
         @intCast(opts.timeout_secs),
         opts.max_bytes,
+        if (opts.allow_http) 0 else 1,
         &out_data,
         &out_len,
         &out_status,
@@ -171,6 +178,7 @@ pub fn get(allocator: Allocator, url: []const u8, opts: Options) Error!Response 
     );
     defer if (out_data) |ptr| zap_curl_free(ptr);
     if (rc == -2) return error.ResponseTooLarge;
+    if (rc == -4) return error.Timeout;
     if (rc != 0) return error.CurlFailed;
 
     const body = if (out_data) |ptr|
@@ -226,13 +234,16 @@ pub fn downloadFile(
         optPtr(extra_in),
         opts.resume_from,
         @intCast(opts.timeout_secs),
+        opts.max_bytes,
         if (opts.show_progress) 1 else 0,
+        if (opts.allow_http) 0 else 1,
         &out_status,
         &etag_buf,
         etag_buf.len,
         &lm_buf,
         lm_buf.len,
     );
+    if (rc == -2) return error.ResponseTooLarge;
     if (rc == -3) return error.FileOpenFailed;
     if (rc != 0) return error.CurlFailed;
 
@@ -272,6 +283,7 @@ pub fn head(allocator: Allocator, url: []const u8, opts: Options) Error!Meta {
         optPtr(lm_in),
         optPtr(extra_in),
         @intCast(opts.timeout_secs),
+        if (opts.allow_http) 0 else 1,
         &out_status,
         &etag_buf,
         etag_buf.len,

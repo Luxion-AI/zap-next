@@ -40,7 +40,7 @@ pub fn sync(allocator: Allocator, io: Io, cache_dir: []const u8) !enum { not_mod
     defer allocator.free(feed_path);
     const stamp_path = try Dir.path.join(allocator, &.{ cache_dir, stamp_filename });
     defer allocator.free(stamp_path);
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{feed_path});
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ feed_path, std.c.getpid() });
     defer allocator.free(tmp_path);
     defer Dir.deleteFileAbsolute(io, tmp_path) catch {};
 
@@ -169,6 +169,25 @@ pub fn searchBytes(
     return try out.toOwnedSlice(allocator);
 }
 
+fn isValidRepoPart(part: []const u8) bool {
+    if (part.len == 0 or part.len > 100) return false;
+    if (mem.eql(u8, part, ".") or mem.eql(u8, part, "..")) return false;
+    if (mem.indexOf(u8, part, "..") != null) return false;
+    for (part) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn isValidGithubRepo(spec: []const u8) bool {
+    const slash = mem.indexOfScalar(u8, spec, '/') orelse return false;
+    const owner = spec[0..slash];
+    const repo = spec[slash + 1 ..];
+    if (mem.indexOfScalar(u8, repo, '/') != null) return false;
+    return isValidRepoPart(owner) and isValidRepoPart(repo);
+}
+
 pub fn extractGithubRepo(url: []const u8) ?[]const u8 {
     const prefix = "https://github.com/";
     if (!mem.startsWith(u8, url, prefix)) return null;
@@ -176,8 +195,8 @@ pub fn extractGithubRepo(url: []const u8) ?[]const u8 {
     var it = mem.splitScalar(u8, rest, '/');
     const owner = it.next() orelse return null;
     const repo = it.next() orelse return null;
-    if (owner.len == 0 or repo.len == 0) return null;
     const clean_repo = if (mem.endsWith(u8, repo, ".git")) repo[0 .. repo.len - 4] else repo;
+    if (!isValidRepoPart(owner) or !isValidRepoPart(clean_repo)) return null;
     const end = prefix.len + owner.len + 1 + clean_repo.len;
     return url[prefix.len..end];
 }

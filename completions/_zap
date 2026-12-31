@@ -55,6 +55,7 @@ _zap() {
         '--appimage[Restrict to AppImages]'
         '(-q --quiet)'{-q,--quiet}'[Print bare package names]'
         '--json[Emit machine-readable JSON]'
+        '--deep[Force full disk walk in zap stats]'
         '--dry-run[Preview upgrade plan with CORE badges]'
         '--raw[Disable bat highlighting on -Gp]'
         '--sort=[Sort AUR results]:mode:(relevance votes pop name recent)'

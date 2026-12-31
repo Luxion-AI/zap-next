@@ -29,3 +29,10 @@ CacheTtlSeconds = 3600
 
 # Privilege escalation helper (sudo or doas)
 SudoBin = sudo
+
+# Keep sudo ticket alive during long AUR builds (opt-in; disabled by default for security)
+SudoLoop = false
+
+# Optional Ed25519 signature verification for `zap skill` index mirror
+# SkillPublicKey = <64-hex-ed25519-public-key>
+# RequireSkillSignature = true

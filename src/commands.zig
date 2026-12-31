@@ -16,6 +16,9 @@ const AurIndex = @import("AurIndex.zig");
 const BuildOverlay = @import("BuildOverlay.zig");
 const AppImage = @import("AppImage.zig");
 const Audit = @import("Audit.zig");
+const AurHotIndex = @import("AurHotIndex.zig");
+const PkgbuildGuard = @import("PkgbuildGuard.zig");
+const Preflight = @import("Preflight.zig");
 const Skill = @import("Skill.zig");
 const SudoLoop = @import("SudoLoop.zig");
 const ui = @import("ui.zig");
@@ -121,12 +124,42 @@ fn timerActive(allocator: Allocator, io: Io, environ_map: *const std.process.Env
     return copy;
 }
 
+fn cachedBuildDirSize(allocator: Allocator, io: Io, cache_dir: []const u8, zap_dir: []const u8, deep: bool) u64 {
+    const st = Dir.cwd().statFile(io, zap_dir, .{}) catch return 0;
+    const mtime_ns: i128 = st.mtime.nanoseconds;
+    const ctime_ns: i128 = st.ctime.nanoseconds;
+    const stamp_path = Dir.path.join(allocator, &.{ cache_dir, "stats-cache.json" }) catch return dirSizeBytes(allocator, io, zap_dir);
+    defer allocator.free(stamp_path);
+
+    if (!deep) {
+        if (Dir.cwd().readFileAlloc(io, stamp_path, allocator, .limited(4096))) |raw| {
+            defer allocator.free(raw);
+            const Cached = struct { mtime_ns: i128, ctime_ns: i128, bytes: u64 };
+            if (std.json.parseFromSlice(Cached, allocator, raw, .{ .ignore_unknown_fields = true })) |p| {
+                defer p.deinit();
+                if (p.value.mtime_ns == mtime_ns and p.value.ctime_ns == ctime_ns) return p.value.bytes;
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const bytes = dirSizeBytes(allocator, io, zap_dir);
+    var out: [160]u8 = undefined;
+    const json_line = std.fmt.bufPrint(&out, "{{\"mtime_ns\":{d},\"ctime_ns\":{d},\"bytes\":{d}}}\n", .{ mtime_ns, ctime_ns, bytes }) catch return bytes;
+    if (Dir.createFileAbsolute(io, stamp_path, .{})) |f_val| {
+        var f = f_val;
+        f.writeStreamingAll(io, json_line) catch {};
+        f.close(io);
+    } else |_| {}
+    return bytes;
+}
+
 pub fn runStats(
     allocator: Allocator,
     io: Io,
     environ_map: *const std.process.Environ.Map,
     cfg: *const Config,
     as_json: bool,
+    deep: bool,
     pal: ui.Palette,
     stdout: *Io.Writer,
 ) !void {
@@ -144,22 +177,20 @@ pub fn runStats(
     const zap_dir = try Dir.path.join(allocator, &.{ cfg.home, ".zap" });
     defer allocator.free(zap_dir);
     const cache_bytes = dirSizeBytes(allocator, io, cfg.cache_dir);
-    const build_bytes = dirSizeBytes(allocator, io, zap_dir);
+    const build_bytes = cachedBuildDirSize(allocator, io, cfg.cache_dir, zap_dir, deep);
     const orphans = lstats.orphans;
 
     var aur_count: u32 = 0;
     var aur_age: i64 = -1;
-    if (AurIndex.open(io, allocator, cfg.cache_dir)) |idx_val| {
-        var idx = idx_val;
-        defer idx.deinit();
-        aur_count = idx.header.pkg_count;
+    if (AurHotIndex.peekAurIndexHeader(io, allocator, cfg.cache_dir)) |hdr| {
+        aur_count = hdr.pkg_count;
         var stamp = AurIndex.loadStamp(io, allocator, cfg.cache_dir);
         defer stamp.deinit(allocator);
         if (stamp.checked_unix > 0) aur_age = AurIndex.nowUnix() - stamp.checked_unix;
-    } else |_| {}
+    }
 
     var sync_count: u32 = 0;
-    if (AlpmCache.openOrBuild(allocator, io, cfg.cache_dir, cfg.repos.items)) |ac_val| {
+    if (AlpmCache.openOrBuildAt(allocator, io, cfg.cache_dir, cfg.dbPath(), cfg.logFile(), cfg.repos.items)) |ac_val| {
         var ac = ac_val;
         defer ac.deinit();
         sync_count = ac.header.sync_count;
@@ -185,7 +216,11 @@ pub fn runStats(
         });
         for (lstats.top_largest, 0..) |p, i| {
             if (i > 0) try stdout.writeByte(',');
-            try stdout.print("{{\"name\":\"{s}\",\"version\":\"{s}\",\"bytes\":{d}}}", .{ p.name, p.version, p.bytes });
+            try stdout.writeAll("{\"name\":");
+            try std.json.Stringify.value(p.name, .{}, stdout);
+            try stdout.writeAll(",\"version\":");
+            try std.json.Stringify.value(p.version, .{}, stdout);
+            try stdout.print(",\"bytes\":{d}}}", .{p.bytes});
         }
         try stdout.writeAll("]}\n");
         return;
@@ -218,8 +253,12 @@ pub fn runStats(
     const ram_free = BuildOverlay.memAvailableMiB(io, allocator);
     const tmp_ok = BuildOverlay.shouldUseTmpfs(cfg, "sample", tmp_free, ram_free);
     try ui.kv(stdout, pal, "PKGEXT Override", if (cfg.fast_pkg_ext) ".pkg.tar (uncompressed, fast)" else "system default");
+    var root_buf: [64]u8 = undefined;
+    const tmp_root = BuildOverlay.tmpfsBuildRoot(&root_buf);
+    var act_buf: [128]u8 = undefined;
+    const act_lbl = std.fmt.bufPrint(&act_buf, "ACTIVE ({s})", .{tmp_root}) catch "ACTIVE";
     try ui.kv(stdout, pal, "tmpfs Build Dir", std.fmt.bufPrint(&val_buf, "{s}  (/tmp free: {d} MiB · RAM avail: {d} MiB)", .{
-        if (tmp_ok) "ACTIVE (/tmp/zap-build)" else "fallback (disk)",
+        if (tmp_ok) act_lbl else "fallback (disk)",
         tmp_free orelse 0,
         ram_free orelse 0,
     }) catch "?");
@@ -259,7 +298,7 @@ pub fn runDoctor(
     defer if (repo_joined.len > 0) allocator.free(repo_joined);
     try ui.statusRow(stdout, pal, if (cfg.repos.items.len > 0) .ok else .warn, "pacman.conf repos", std.fmt.bufPrint(&repo_buf, "{d} ({s})", .{ cfg.repos.items.len, repo_joined }) catch "?");
 
-    if (AlpmCache.openOrBuild(allocator, io, cfg.cache_dir, cfg.repos.items)) |ac_val| {
+    if (AlpmCache.openOrBuildAt(allocator, io, cfg.cache_dir, cfg.dbPath(), cfg.logFile(), cfg.repos.items)) |ac_val| {
         var ac = ac_val;
         defer ac.deinit();
         var d: [96]u8 = undefined;
@@ -268,16 +307,14 @@ pub fn runDoctor(
         try ui.statusRow(stdout, pal, .warn, "alpm.idx (mmap)", "unavailable");
     }
 
-    if (AurIndex.open(io, allocator, cfg.cache_dir)) |idx_val| {
-        var idx = idx_val;
-        defer idx.deinit();
+    if (AurHotIndex.peekAurIndexHeader(io, allocator, cfg.cache_dir)) |hdr| {
         var stamp = AurIndex.loadStamp(io, allocator, cfg.cache_dir);
         defer stamp.deinit(allocator);
         var ab: [32]u8 = undefined;
         var d: [96]u8 = undefined;
         const age = if (stamp.checked_unix > 0) AurIndex.nowUnix() - stamp.checked_unix else -1;
-        try ui.statusRow(stdout, pal, .ok, "aur.idx (mmap)", std.fmt.bufPrint(&d, "{d} pkgs · {s}", .{ idx.header.pkg_count, ui.formatAge(&ab, age) }) catch "");
-    } else |_| {
+        try ui.statusRow(stdout, pal, .ok, "aur.idx (mmap)", std.fmt.bufPrint(&d, "{d} pkgs · {s}", .{ hdr.pkg_count, ui.formatAge(&ab, age) }) catch "");
+    } else {
         try ui.statusRow(stdout, pal, .warn, "aur.idx (mmap)", "missing (run `zap --refresh-index -Ss --aur yay`)");
     }
 
@@ -304,7 +341,10 @@ pub fn runDoctor(
         std.fmt.bufPrint(&tb, "/tmp free {d} MiB · RAM avail {d} MiB · {d} leftover dir(s) (run zap -Sc)", .{ tf, ra, tmpfs_leftovers }) catch ""
     else
         std.fmt.bufPrint(&tb, "/tmp free {d} MiB · RAM avail {d} MiB · clean", .{ tf, ra }) catch "";
-    try ui.statusRow(stdout, pal, if (BuildOverlay.shouldUseTmpfs(cfg, "sample", tf, ra)) (if (tmpfs_leftovers > 0) .warn else .ok) else .warn, "tmpfs /tmp/zap-build", tb_msg);
+    var root_buf: [64]u8 = undefined;
+    var lbl_buf: [96]u8 = undefined;
+    const tmpfs_lbl = std.fmt.bufPrint(&lbl_buf, "tmpfs {s}", .{BuildOverlay.tmpfsBuildRoot(&root_buf)}) catch "tmpfs";
+    try ui.statusRow(stdout, pal, if (BuildOverlay.shouldUseTmpfs(cfg, "sample", tf, ra)) (if (tmpfs_leftovers > 0) .warn else .ok) else .warn, tmpfs_lbl, tb_msg);
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "ccache")) .ok else .opt, "ccache", if (cfg.use_ccache) "enabled" else "installed (opt-in via --ccache)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "sccache")) .ok else .opt, "sccache", if (cfg.use_sccache) "enabled" else "installed (opt-in via --sccache)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "mold")) .ok else .opt, "mold", if (cfg.use_mold) "enabled" else "installed (opt-in via --mold)");
@@ -327,8 +367,14 @@ pub fn runDoctor(
         (if (Dir.accessAbsolute(io, "/usr/lib/libfuse3.so", .{})) |_| true else |_| false);
     try ui.statusRow(stdout, pal, if (fuse2) .ok else .opt, "FUSE2", "legacy Type 2 AppImages");
     try ui.statusRow(stdout, pal, if (fuse3) .ok else .opt, "FUSE3", "modern AppImages");
-    try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "unsquashfs")) .ok else .opt, "unsquashfs", "zero-exec metadata extract (fallback: --appimage-extract)");
+    try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "unsquashfs")) .ok else .opt, "unsquashfs", "zero-exec metadata extract (fallback: bwrap / --appimage-extract)");
+    try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "bwrap")) .ok else .opt, "bwrap", "sandboxed AppImage extraction fallback (no net, ro host)");
+    try ui.statusRow(stdout, pal, if (Preflight.detectSnapshotTool(allocator, io, environ_map) != null) .ok else .opt, "btrfs snapshot", Preflight.detectSnapshotTool(allocator, io, environ_map) orelse "install snapper or timeshift for [CORE] rollback");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "zsync")) .ok else .opt, "zsync", "delta updates");
+    const hot_path = Dir.path.join(allocator, &.{ cfg.cache_dir, AurHotIndex.index_filename }) catch "";
+    defer if (hot_path.len > 0) allocator.free(hot_path);
+    const has_hot = hot_path.len > 0 and (if (Dir.accessAbsolute(io, hot_path, .{})) |_| true else |_| false);
+    try ui.statusRow(stdout, pal, if (has_hot) .ok else .opt, "aur-hot.idx (mmap)", if (has_hot) "compact low-RSS -Ss index ready" else "built lazily on next `zap -Ss`");
 
     var reg = AppImage.Registry.load(allocator, io, cfg.data_dir) catch return;
     defer reg.deinit();
@@ -368,6 +414,7 @@ pub fn runConfig(
     defer if (ign_str.len > 0) allocator.free(ign_str);
     try ui.kv(stdout, pal, "IgnorePkg", if (ign_str.len > 0) ign_str else "(none)");
     try ui.kv(stdout, pal, "SudoBin", cfg.sudoProgram());
+    try ui.kv(stdout, pal, "SudoLoop", if (cfg.sudo_loop) "true (opt-in)" else "false");
     try ui.kv(stdout, pal, "FastPkgExt", if (cfg.fast_pkg_ext) "true (PKGEXT='.pkg.tar')" else "false");
     var buf: [64]u8 = undefined;
     try ui.kv(stdout, pal, "UseTmpfs", std.fmt.bufPrint(&buf, "{s} (min /tmp={d} MiB, RAM={d} MiB)", .{ if (cfg.use_tmpfs) "true" else "false", cfg.tmpfs_min_free_mib, cfg.ram_min_avail_mib }) catch "?");
@@ -376,6 +423,8 @@ pub fn runConfig(
     try ui.kv(stdout, pal, "UseMold", if (cfg.use_mold) "true" else "false");
     try ui.kv(stdout, pal, "Devel (-git/-vcs)", if (cfg.devel) "true" else "false");
     try ui.kv(stdout, pal, "AppImageUpgrade", if (cfg.appimage_upgrade) "true" else "false");
+    try ui.kv(stdout, pal, "SkillPublicKey", if (cfg.skill_public_key != null) "configured (Ed25519 enforced)" else "(unset)");
+    try ui.kv(stdout, pal, "RequireSkillSig", if (cfg.require_skill_sig) "true" else "false");
     try ui.kv(stdout, pal, "CacheTtlSeconds", std.fmt.bufPrint(&buf, "{d}s", .{cfg.cache_ttl_secs}) catch "?");
     try stdout.writeByte('\n');
 }
@@ -390,7 +439,7 @@ pub fn runForeignStatus(
     pal: ui.Palette,
     stdout: *Io.Writer,
 ) !void {
-    var alpm_cache = try AlpmCache.openOrBuild(allocator, io, cfg.cache_dir, cfg.repos.items);
+    var alpm_cache = try AlpmCache.openOrBuildAt(allocator, io, cfg.cache_dir, cfg.dbPath(), cfg.logFile(), cfg.repos.items);
     defer alpm_cache.deinit();
 
     var aur_tracked: usize = 0;
@@ -409,16 +458,23 @@ pub fn runForeignStatus(
             first = false;
             if (idx.get(lv.name())) |view| {
                 const is_newer = try Alpm.isNewerThan(allocator, view.version(), lv.version());
-                try stdout.print("{{\"name\":\"{s}\",\"installed\":\"{s}\",\"source\":\"aur\",\"aur_version\":\"{s}\",\"update\":{},\"out_of_date\":{},\"orphan\":{}}}", .{
-                    lv.name(),
-                    lv.version(),
-                    view.version(),
+                try stdout.writeAll("{\"name\":");
+                try std.json.Stringify.value(lv.name(), .{}, stdout);
+                try stdout.writeAll(",\"installed\":");
+                try std.json.Stringify.value(lv.version(), .{}, stdout);
+                try stdout.writeAll(",\"source\":\"aur\",\"aur_version\":");
+                try std.json.Stringify.value(view.version(), .{}, stdout);
+                try stdout.print(",\"update\":{},\"out_of_date\":{},\"orphan\":{}}}", .{
                     is_newer,
                     view.rec.out_of_date > 0,
                     view.maintainer().len == 0,
                 });
             } else {
-                try stdout.print("{{\"name\":\"{s}\",\"installed\":\"{s}\",\"source\":\"local\"}}", .{ lv.name(), lv.version() });
+                try stdout.writeAll("{\"name\":");
+                try std.json.Stringify.value(lv.name(), .{}, stdout);
+                try stdout.writeAll(",\"installed\":");
+                try std.json.Stringify.value(lv.version(), .{}, stdout);
+                try stdout.writeAll(",\"source\":\"local\"}");
             }
         }
         try stdout.writeAll("]\n");
@@ -500,6 +556,8 @@ pub fn runBuildLocal(
         try stderr.print("zap: no PKGBUILD found in '{s}'\n", .{dir});
         return 1;
     };
+    _ = Preflight.checkDiskSpace(allocator, dir, 512, pal, stderr);
+    _ = PkgbuildGuard.printWarningsForFile(allocator, io, pkgbuild_path, pal, stderr);
 
     const base_name = Dir.path.basename(dir);
     const label = if (mem.eql(u8, base_name, ".") or base_name.len == 0) "local-pkg" else base_name;
@@ -507,7 +565,7 @@ pub fn runBuildLocal(
     defer if (overlay) |*ov| ov.deinit(allocator);
 
     var sudo_loop = SudoLoop.start(io, environ_map, cfg.sudoProgram());
-    sudo_loop.begin();
+    if (cfg.sudo_loop) sudo_loop.begin();
     defer sudo_loop.stop();
 
     if (args.use_chroot) {
@@ -629,7 +687,7 @@ pub fn runDumpBrowse(
     const show_app = !any_filter or args.filter_appimage;
 
     if (show_repo) {
-        var ac = try AlpmCache.openOrBuild(allocator, io, cfg.cache_dir, cfg.repos.items);
+        var ac = try AlpmCache.openOrBuildAt(allocator, io, cfg.cache_dir, cfg.dbPath(), cfg.logFile(), cfg.repos.items);
         defer ac.deinit();
         for (ac.sync_records) |*rec| {
             const v: AlpmCache.SyncView = .{ .cache = &ac, .rec = rec };
@@ -698,7 +756,19 @@ pub fn runBrowse(
     defer allocator.free(dump_res.stdout);
     defer allocator.free(dump_res.stderr);
 
-    const preview_cmd = try std.fmt.allocPrint(allocator, "{s} -Si {{1}}", .{self_exe});
+    // Quote self_exe for fzf's /bin/sh preview command so spaces/metachars can never inject or break.
+    var quoted_exe: std.ArrayList(u8) = .empty;
+    defer quoted_exe.deinit(allocator);
+    try quoted_exe.append(allocator, '\'');
+    for (self_exe) |ch| {
+        if (ch == '\'') {
+            try quoted_exe.appendSlice(allocator, "'\\''");
+        } else {
+            try quoted_exe.append(allocator, ch);
+        }
+    }
+    try quoted_exe.append(allocator, '\'');
+    const preview_cmd = try std.fmt.allocPrint(allocator, "{s} -Si {{1}}", .{quoted_exe.items});
     defer allocator.free(preview_cmd);
 
     var fzf_argv: std.ArrayList([]const u8) = .empty;

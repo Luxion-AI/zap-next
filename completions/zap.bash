@@ -1,4 +1,4 @@
-# Bash completion for zap (zap-next v0.5.0)
+# Bash completion for zap (zap-next v0.5.5)
 
 _zap_completions() {
     local cur first
@@ -6,7 +6,7 @@ _zap_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     first="${COMP_WORDS[1]:-}"
 
-    local opts="app skill browse stats doctor config open news downgrade audit -S -Ss -Si -Sp -Syu -Syua -Sua -Qu -Qua -Qur -Qma -Bi -Ps -Yc -Sc -Scc -G -Gp -Gw -Rns -Qm -Qs -Qi --help --version --aur --repo --appimage --quiet --json --dry-run --raw --sort= --limit= --devel --nodevel --refresh-index --no-tmpfs --no-fast-pkg --chroot --ccache --sccache --mold --needed --noconfirm --clean --timings --all --mark-read"
+    local opts="app skill browse stats doctor config open news downgrade audit -S -Ss -Si -Sp -Syu -Syua -Sua -Qu -Qua -Qur -Qma -Bi -Ps -Yc -Sc -Scc -G -Gp -Gw -Rns -Qm -Qs -Qi --help --version --aur --repo --appimage --quiet --json --deep --dry-run --raw --sort= --limit= --devel --nodevel --refresh-index --no-tmpfs --no-fast-pkg --chroot --ccache --sccache --mold --needed --noconfirm --clean --timings --all --mark-read"
 
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )

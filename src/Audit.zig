@@ -252,17 +252,29 @@ pub fn runAudit(
     for (findings) |f| {
         if (f.fixed != null) fixable += 1;
         const scol = severityColor(pal, f.severity);
-        try stdout.print("  {s}[{s:<8}]{s} {s}{s:<28}{s} {s}", .{
-            scol, f.severity, pal.reset, pal.bold, f.pkg_name, pal.reset, f.installed,
-        });
+        try stdout.print("  {s}[{s:<8}]{s} {s}", .{ scol, f.severity, pal.reset, pal.bold });
+        try ui.writeSanitized(stdout, f.pkg_name);
+        if (f.pkg_name.len < 28) {
+            for (0..28 - f.pkg_name.len) |_| try stdout.writeByte(' ');
+        }
+        try stdout.print("{s} ", .{pal.reset});
+        try ui.writeSanitized(stdout, f.installed);
         if (f.fixed) |fx| {
-            try stdout.print(" -> {s}{s}{s} ({s})", .{ pal.green, fx, pal.reset, f.avg_name });
+            try stdout.print(" -> {s}", .{pal.green});
+            try ui.writeSanitized(stdout, fx);
+            try stdout.print("{s} (", .{pal.reset});
+            try ui.writeSanitized(stdout, f.avg_name);
+            try stdout.writeByte(')');
         } else {
-            try stdout.print(" {s}(unfixed · {s}){s}", .{ pal.dim, f.avg_name, pal.reset });
+            try stdout.print(" {s}(unfixed · ", .{pal.dim});
+            try ui.writeSanitized(stdout, f.avg_name);
+            try stdout.print("){s}", .{pal.reset});
         }
         try stdout.writeByte('\n');
         if (f.cve_list.len > 0) {
-            try stdout.print("             {s}{s}{s}\n", .{ pal.dim, f.cve_list, pal.reset });
+            try stdout.print("             {s}", .{pal.dim});
+            try ui.writeSanitized(stdout, f.cve_list);
+            try stdout.print("{s}\n", .{pal.reset});
         }
     }
     var l1_buf: [96]u8 = undefined;

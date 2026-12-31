@@ -1,4 +1,4 @@
-.TH ZAP 1 "2026-12-31" "zap 0.5.0" "User Commands"
+.TH ZAP 1 "2026-12-31" "zap 0.5.5" "User Commands"
 .SH NAME
 zap \- ultra-fast all-in-one Arch Linux package manager (pacman + AUR + AppImage)
 .SH SYNOPSIS
@@ -60,8 +60,8 @@ Display Arch Linux News RSS announcements with manual-intervention highlighting.
 .B zap audit [--refresh-index] [--json] [-q]
 Cross-reference installed packages against the Arch Linux Security Tracker (\fBsecurity.archlinux.org\fR).
 .TP
-.B zap stats (-Ps) [--json]
-Show installed package telemetry, index/build cache footprint, live tmpfs/PKGEXT status, and Top 10 largest packages.
+.B zap stats (-Ps) [--deep] [--json]
+Show installed package telemetry, index/build cache footprint (cached mtime by default; \fB--deep\fR forces full disk walk), live tmpfs/PKGEXT status, and Top 10 largest packages.
 .TP
 .B zap doctor
 Audit repositories, mmap indexes, systemd timer, helpers, tmpfs cleanliness, FUSE2/FUSE3, and managed AppImages.

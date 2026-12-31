@@ -357,7 +357,9 @@ pub fn printUnreadBanner(
     for (items[0..show]) |it| {
         const badge = if (it.needs_attention) " [ACTION]" else "";
         const bcol = if (it.needs_attention) pal.red else pal.dim;
-        stderr.print("   • {s}{s}{s}{s}{s}\n", .{ pal.bold, it.title, pal.reset, bcol, badge }) catch return;
+        stderr.print("   • {s}", .{pal.bold}) catch return;
+        ui.writeSanitized(stderr, it.title) catch return;
+        stderr.print("{s}{s}{s}\n", .{ pal.reset, bcol, badge }) catch return;
         stderr.print("{s}", .{pal.reset}) catch return;
     }
     stderr.print("   {s}Run `zap news` to read details or `zap news --mark-read` to silence.{s}\n\n", .{ pal.dim, pal.reset }) catch {};
@@ -428,15 +430,19 @@ pub fn runNews(
         else
             "";
         const bcol = if (it.needs_attention) pal.red else pal.mint;
-        try stdout.print("  {s}{s}{s}{s}{s}{s}\n", .{
-            pal.bold, it.title, pal.reset, bcol, badge, pal.reset,
-        });
+        try stdout.print("  {s}", .{pal.bold});
+        try ui.writeSanitized(stdout, it.title);
+        try stdout.print("{s}{s}{s}{s}\n", .{ pal.reset, bcol, badge, pal.reset });
         if (it.pub_date.len > 0) {
             const short_date = if (it.pub_date.len > 16) it.pub_date[0..16] else it.pub_date;
-            try stdout.print("    {s}{s} · {s}{s}\n", .{ pal.dim, short_date, it.link, pal.reset });
+            try stdout.print("    {s}{s} · ", .{ pal.dim, short_date });
+            try ui.writeSanitized(stdout, it.link);
+            try stdout.print("{s}\n", .{pal.reset});
         }
         if (it.summary.len > 0) {
-            try stdout.print("    {s}\n", .{it.summary});
+            try stdout.writeAll("    ");
+            try ui.writeSanitized(stdout, it.summary);
+            try stdout.writeByte('\n');
         }
         try stdout.writeByte('\n');
     }

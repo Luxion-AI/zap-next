@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <curl/curl.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,15 +24,23 @@ typedef struct {
 } ZapHeaders;
 
 static size_t write_buf_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    if (size > 0 && nmemb > SIZE_MAX / size) {
+        ((ZapBuf *)userdata)->overflow = 1;
+        return 0;
+    }
     size_t total = size * nmemb;
     ZapBuf *buf = (ZapBuf *)userdata;
-    if (buf->max_bytes > 0 && buf->len + total > buf->max_bytes) {
+    if (buf->max_bytes > 0 && (total > buf->max_bytes || buf->len > buf->max_bytes - total)) {
         buf->overflow = 1;
         return 0;
     }
     if (buf->len + total + 1 > buf->cap) {
         size_t new_cap = buf->cap == 0 ? 4096 : buf->cap * 2;
         while (new_cap < buf->len + total + 1) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = buf->len + total + 1;
+                break;
+            }
             new_cap *= 2;
         }
         char *next = realloc(buf->data, new_cap);
@@ -47,9 +56,27 @@ static size_t write_buf_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
     return total;
 }
 
+typedef struct {
+    FILE *fp;
+    size_t written;
+    size_t max_bytes;
+    int overflow;
+} ZapFileSink;
+
 static size_t write_file_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
-    FILE *fp = (FILE *)userdata;
-    return fwrite(ptr, size, nmemb, fp);
+    if (size > 0 && nmemb > SIZE_MAX / size) {
+        ((ZapFileSink *)userdata)->overflow = 1;
+        return 0;
+    }
+    size_t total = size * nmemb;
+    ZapFileSink *sink = (ZapFileSink *)userdata;
+    if (sink->max_bytes > 0 && (total > sink->max_bytes || sink->written > sink->max_bytes - total)) {
+        sink->overflow = 1;
+        return 0;
+    }
+    size_t w = fwrite(ptr, 1, total, sink->fp);
+    sink->written += w;
+    return w;
 }
 
 static void trim_crlf(char *s) {
@@ -57,6 +84,14 @@ static void trim_crlf(char *s) {
     while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
         s[--n] = '\0';
     }
+}
+
+static int has_crlf(const char *s) {
+    if (!s) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\r' || *p == '\n') return 1;
+    }
+    return 0;
 }
 
 static size_t header_cb(char *buffer, size_t size, size_t nitems, void *userdata) {
@@ -114,11 +149,16 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 static void apply_common(CURL *easy, const char *url, const char *user_agent,
                          long timeout_secs, struct curl_slist **headers,
                          const char *if_none_match, const char *if_modified_since,
-                         const char *extra_header) {
+                         const char *extra_header, int https_only) {
     curl_easy_setopt(easy, CURLOPT_URL, url);
     curl_easy_setopt(easy, CURLOPT_USERAGENT, user_agent ? user_agent : "zap/0.1.0");
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 10L);
+#ifdef CURLOPT_PROTOCOLS_STR
+    const char *protos = https_only ? "https" : "http,https";
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, protos);
+    curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, protos);
+#endif
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
@@ -128,17 +168,17 @@ static void apply_common(CURL *easy, const char *url, const char *user_agent,
     if (timeout_secs > 0) {
         curl_easy_setopt(easy, CURLOPT_TIMEOUT, timeout_secs);
     }
-    if (if_none_match && if_none_match[0] != '\0') {
+    if (if_none_match && if_none_match[0] != '\0' && !has_crlf(if_none_match)) {
         char h[320];
         snprintf(h, sizeof(h), "If-None-Match: %s", if_none_match);
         *headers = curl_slist_append(*headers, h);
     }
-    if (if_modified_since && if_modified_since[0] != '\0') {
+    if (if_modified_since && if_modified_since[0] != '\0' && !has_crlf(if_modified_since)) {
         char h[192];
         snprintf(h, sizeof(h), "If-Modified-Since: %s", if_modified_since);
         *headers = curl_slist_append(*headers, h);
     }
-    if (extra_header && extra_header[0] != '\0') {
+    if (extra_header && extra_header[0] != '\0' && !has_crlf(extra_header)) {
         *headers = curl_slist_append(*headers, extra_header);
     }
     if (*headers) {
@@ -181,6 +221,7 @@ int zap_curl_get(const char *url,
                  const char *extra_header,
                  long timeout_secs,
                  size_t max_bytes,
+                 int https_only,
                  char **out_data,
                  size_t *out_len,
                  long *out_status,
@@ -201,7 +242,7 @@ int zap_curl_get(const char *url,
     struct curl_slist *headers = NULL;
 
     apply_common(easy, url, user_agent, timeout_secs, &headers,
-                 if_none_match, if_modified_since, extra_header);
+                 if_none_match, if_modified_since, extra_header, https_only);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_buf_cb);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, &buf);
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header_cb);
@@ -218,7 +259,9 @@ int zap_curl_get(const char *url,
 
     if (rc != CURLE_OK) {
         free(buf.data);
-        return buf.overflow ? -2 : (int)rc;
+        if (buf.overflow) return -2;
+        if (rc == CURLE_OPERATION_TIMEDOUT) return -4;
+        return (int)rc;
     }
 
     *out_data = buf.data;
@@ -234,7 +277,9 @@ int zap_curl_download(const char *url,
                       const char *extra_header,
                       int64_t resume_from,
                       long timeout_secs,
+                      size_t max_bytes,
                       int show_progress,
+                      int https_only,
                       long *out_status,
                       char *out_etag,
                       size_t etag_cap,
@@ -242,26 +287,36 @@ int zap_curl_download(const char *url,
                       size_t last_mod_cap) {
     *out_status = 0;
 
-    const char *mode = resume_from > 0 ? "ab" : "wb";
-    FILE *fp = fopen(dest_path, mode);
-    if (!fp) return -3;
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (resume_from > 0 ? O_APPEND : O_TRUNC);
+    int fd = open(dest_path, flags, 0644);
+    if (fd < 0) return -3;
+    FILE *fp = fdopen(fd, resume_from > 0 ? "ab" : "wb");
+    if (!fp) {
+        close(fd);
+        return -3;
+    }
 
     CURL *easy = curl_easy_init();
     if (!easy) {
         fclose(fp);
+        if (resume_from <= 0) unlink(dest_path);
         return -1;
     }
 
+    ZapFileSink sink = { .fp = fp, .written = 0, .max_bytes = max_bytes, .overflow = 0 };
     ZapHeaders hdr = {0};
     ZapProgress prog = { .resume_offset = resume_from > 0 ? resume_from : 0, .last_pct = -1 };
     struct curl_slist *headers = NULL;
 
     apply_common(easy, url, user_agent, timeout_secs, &headers,
-                 if_none_match, if_modified_since, extra_header);
+                 if_none_match, if_modified_since, extra_header, https_only);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_file_cb);
-    curl_easy_setopt(easy, CURLOPT_WRITEDATA, fp);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, &hdr);
+    if (max_bytes > 0) {
+        curl_easy_setopt(easy, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)max_bytes);
+    }
     if (resume_from > 0) {
         curl_easy_setopt(easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume_from);
     }
@@ -284,8 +339,13 @@ int zap_curl_download(const char *url,
 
     curl_slist_free_all(headers);
     curl_easy_cleanup(easy);
-    fclose(fp);
-    return (rc == CURLE_OK) ? 0 : (int)rc;
+    int close_rc = fclose(fp);
+    if (rc != CURLE_OK || close_rc != 0) {
+        if (resume_from <= 0) unlink(dest_path);
+        if (sink.overflow || rc == CURLE_FILESIZE_EXCEEDED) return -2;
+        return rc != CURLE_OK ? (int)rc : -3;
+    }
+    return 0;
 }
 
 int zap_curl_head(const char *url,
@@ -294,6 +354,7 @@ int zap_curl_head(const char *url,
                   const char *if_modified_since,
                   const char *extra_header,
                   long timeout_secs,
+                  int https_only,
                   long *out_status,
                   char *out_etag,
                   size_t etag_cap,
@@ -310,7 +371,7 @@ int zap_curl_head(const char *url,
     struct curl_slist *headers = NULL;
 
     apply_common(easy, url, user_agent, timeout_secs, &headers,
-                 if_none_match, if_modified_since, extra_header);
+                 if_none_match, if_modified_since, extra_header, https_only);
     curl_easy_setopt(easy, CURLOPT_NOBODY, 1L);
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, &hdr);
@@ -362,7 +423,8 @@ int zap_curl_fetch_many(const char *const *urls,
         if (!e) break;
         bufs[next].max_bytes = max_bytes_each;
         struct curl_slist *hdrs = NULL;
-        apply_common(e, urls[next], user_agent, timeout_secs, &hdrs, NULL, NULL, NULL);
+        apply_common(e, urls[next], user_agent, timeout_secs, &hdrs, NULL, NULL, NULL, 1);
+        if (hdrs) curl_slist_free_all(hdrs);
         curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, write_buf_cb);
         curl_easy_setopt(e, CURLOPT_WRITEDATA, &bufs[next]);
         curl_easy_setopt(e, CURLOPT_PRIVATE, (void *)(uintptr_t)next);
@@ -409,7 +471,8 @@ int zap_curl_fetch_many(const char *const *urls,
                     if (ne) {
                         bufs[next].max_bytes = max_bytes_each;
                         struct curl_slist *hdrs = NULL;
-                        apply_common(ne, urls[next], user_agent, timeout_secs, &hdrs, NULL, NULL, NULL);
+                        apply_common(ne, urls[next], user_agent, timeout_secs, &hdrs, NULL, NULL, NULL, 1);
+                        if (hdrs) curl_slist_free_all(hdrs);
                         curl_easy_setopt(ne, CURLOPT_WRITEFUNCTION, write_buf_cb);
                         curl_easy_setopt(ne, CURLOPT_WRITEDATA, &bufs[next]);
                         curl_easy_setopt(ne, CURLOPT_PRIVATE, (void *)(uintptr_t)next);

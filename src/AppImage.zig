@@ -100,6 +100,7 @@ fn tryZsyncDelta(
     }
     if (!has_zsync) return false;
 
+    if (!mem.startsWith(u8, zsync_url, "https://")) return false;
     stderr.print("{s}::{s} Attempting zsync delta update...\n", .{ color.bold_foreground_blue, color.reset }) catch {};
     stderr.flush() catch {};
     const res = std.process.run(allocator, io, .{
@@ -201,12 +202,18 @@ pub fn assetArchScore(asset_name: []const u8) i8 {
     };
 }
 
+pub const InstallOptions = struct {
+    allow_http: bool = false,
+    allow_unsandboxed_extract: bool = false,
+};
+
 pub fn fetchLatestGithubRelease(
     allocator: Allocator,
     environ_map: *const std.process.Environ.Map,
     owner_repo: []const u8,
     if_none_match: ?[]const u8,
 ) !?GhRelease {
+    if (!HubIndex.isValidGithubRepo(owner_repo)) return error.InvalidGithubRepo;
     const api_url = try std.fmt.allocPrint(allocator, "https://api.github.com/repos/{s}/releases/latest", .{owner_repo});
     defer allocator.free(api_url);
 
@@ -296,6 +303,18 @@ pub fn install(
     raw_source: []const u8,
     stderr: *Io.Writer,
 ) !void {
+    return installWithOptions(allocator, io, environ_map, cfg, raw_source, .{}, stderr);
+}
+
+pub fn installWithOptions(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const Config,
+    raw_source: []const u8,
+    opts: InstallOptions,
+    stderr: *Io.Writer,
+) !void {
     try Dir.cwd().createDirPath(io, cfg.appimage_dir);
     try Dir.cwd().createDirPath(io, cfg.cache_dir);
 
@@ -332,13 +351,21 @@ pub fn install(
         defer rel.deinit(allocator);
 
         if (rel.sha256_url) |sum_url| {
-            if (http.get(allocator, sum_url, .{ .timeout_secs = 20, .max_bytes = 256 * 1024 })) |sr_val| {
-                var sr = sr_val;
-                defer sr.deinit(allocator);
-                if (sr.meta.status >= 200 and sr.meta.status < 300) {
-                    expected_sha256 = extractExpectedSha256(sr.body, rel.asset_name);
-                }
-            } else |_| {}
+            if (!opts.allow_http and !mem.startsWith(u8, sum_url, "https://")) {
+                return error.InsecureUrl;
+            }
+            var sr = http.get(allocator, sum_url, .{
+                .timeout_secs = 20,
+                .max_bytes = 256 * 1024,
+                .allow_http = opts.allow_http,
+            }) catch return error.ChecksumFetchFailed;
+            defer sr.deinit(allocator);
+            if (sr.meta.status < 200 or sr.meta.status >= 300) return error.ChecksumFetchFailed;
+            expected_sha256 = extractExpectedSha256(sr.body, rel.asset_name) orelse return error.ChecksumMissing;
+        }
+
+        if (!opts.allow_http and !mem.startsWith(u8, rel.download_url, "https://")) {
+            return error.InsecureUrl;
         }
 
         const dl_tmp = try uniqueTmpPath(allocator, cfg.cache_dir, "appimage-dl");
@@ -367,7 +394,9 @@ pub fn install(
             try stderr.flush();
             var meta = try http.downloadFile(allocator, rel.download_url, dl_tmp, .{
                 .timeout_secs = 300,
+                .max_bytes = 2 * 1024 * 1024 * 1024,
                 .show_progress = true,
+                .allow_http = opts.allow_http,
             });
             defer meta.deinit(allocator);
             if (meta.status < 200 or meta.status >= 300) return error.HttpErrorStatus;
@@ -380,6 +409,11 @@ pub fn install(
         etag = try allocator.dupe(u8, rel.etag);
         display_name = try allocator.dupe(u8, repo_tail);
     } else if (mem.startsWith(u8, source, "https://") or mem.startsWith(u8, source, "http://")) {
+        if (!opts.allow_http and mem.startsWith(u8, source, "http://")) {
+            try stderr.writeAll("error: refusing plain HTTP AppImage URL (use https:// or pass --allow-insecure-http).\n");
+            try stderr.flush();
+            return error.InsecureUrl;
+        }
         kind = .url;
         const dl_tmp = try uniqueTmpPath(allocator, cfg.cache_dir, "appimage-dl");
         tmp_file = dl_tmp;
@@ -391,7 +425,9 @@ pub fn install(
         try stderr.flush();
         var meta = try http.downloadFile(allocator, source, dl_tmp, .{
             .timeout_secs = 300,
+            .max_bytes = 2 * 1024 * 1024 * 1024,
             .show_progress = true,
+            .allow_http = opts.allow_http,
         });
         defer meta.deinit(allocator);
         if (meta.status < 200 or meta.status >= 300) return error.HttpErrorStatus;
@@ -426,7 +462,7 @@ pub fn install(
         const repo = chosen.github_repo orelse return error.NoGithubSource;
         const gh_spec = try std.fmt.allocPrint(allocator, "gh:{s}", .{repo});
         defer allocator.free(gh_spec);
-        return install(allocator, io, environ_map, cfg, gh_spec, stderr);
+        return installWithOptions(allocator, io, environ_map, cfg, gh_spec, opts, stderr);
     }
     defer allocator.free(source_ref);
     defer allocator.free(version);
@@ -501,7 +537,22 @@ pub fn install(
     }
 
     var rotated_old = false;
+    var promoted_new = false;
+    errdefer {
+        if (promoted_new) {
+            if (rotated_old) {
+                Dir.renameAbsolute(bak_path, final_path, io) catch {};
+            } else {
+                Dir.deleteFileAbsolute(io, final_path) catch {};
+            }
+        }
+    }
     if (prev_reg.find(id)) |old_entry| {
+        if (!mem.eql(u8, old_entry.source_ref, source_ref) or old_entry.source != kind) {
+            try stderr.print("error: AppImage ID `{s}` is already used by {s}; refusing to overwrite.\n", .{ id, old_entry.source_ref });
+            try stderr.flush();
+            return error.AppIdConflict;
+        }
         const old_exists = if (Dir.accessAbsolute(io, final_path, .{})) |_| true else |_| false;
         if (old_exists) {
             if (Dir.renameAbsolute(final_path, bak_path, io)) |_| {
@@ -523,6 +574,7 @@ pub fn install(
         if (rotated_old) Dir.renameAbsolute(bak_path, final_path, io) catch {};
         return err;
     };
+    promoted_new = true;
 
     var integ = try Desktop.integrate(
         allocator,
@@ -533,7 +585,7 @@ pub fn install(
         display_name,
         final_path,
         elf.squashfs_offset,
-        true,
+        opts.allow_unsandboxed_extract,
         stderr,
     );
     defer integ.deinit(allocator);
@@ -567,6 +619,7 @@ pub fn install(
         .backup_path = if (saved_bak_path.len > 0) try allocator.dupe(u8, saved_bak_path) else "",
     });
     try reg.save(io, cfg.data_dir);
+    promoted_new = false;
 
     try stderr.print("{s}::{s} Installed AppImage {s}{s}{s} ({s})\n   bin: {s}\n   desktop: {s}\n", .{
         color.bold_foreground_green,
@@ -709,7 +762,10 @@ pub fn rollback(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8
     if (Dir.accessAbsolute(io, e.backup_path, .{})) |_| {} else |_| return error.NoBackupAvailable;
 
     const swap_tmp = try uniqueTmpPath(allocator, cfg.appimage_dir, id);
-    defer allocator.free(swap_tmp);
+    defer {
+        Dir.deleteFileAbsolute(io, swap_tmp) catch {};
+        allocator.free(swap_tmp);
+    }
     try Dir.renameAbsolute(e.file_path, swap_tmp, io);
     Dir.renameAbsolute(e.backup_path, e.file_path, io) catch |err| {
         Dir.renameAbsolute(swap_tmp, e.file_path, io) catch {};
@@ -787,8 +843,16 @@ pub fn remove(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, 
     defer reg.deinit();
     var removed = reg.remove(id) orelse return error.AppImageNotFound;
     defer removed.deinit(allocator);
-    Desktop.removeFiles(io, removed.file_path, removed.symlink_path, removed.desktop_path, removed.icon_path);
-    if (removed.backup_path.len > 0) Dir.deleteFileAbsolute(io, removed.backup_path) catch {};
+    const icons_dir = try Dir.path.join(allocator, &.{ cfg.data_dir, "icons" });
+    defer allocator.free(icons_dir);
+    const safe_file = if (Desktop.isPathInsideDir(removed.file_path, cfg.appimage_dir)) removed.file_path else "";
+    const safe_link = if (Desktop.isPathInsideDir(removed.symlink_path, cfg.bin_dir)) removed.symlink_path else "";
+    const safe_desk = if (Desktop.isPathInsideDir(removed.desktop_path, cfg.apps_dir)) removed.desktop_path else "";
+    const safe_icon = if (Desktop.isPathInsideDir(removed.icon_path, icons_dir)) removed.icon_path else "";
+    Desktop.removeFiles(io, safe_file, safe_link, safe_desk, safe_icon);
+    if (removed.backup_path.len > 0 and Desktop.isPathInsideDir(removed.backup_path, cfg.appimage_dir)) {
+        Dir.deleteFileAbsolute(io, removed.backup_path) catch {};
+    }
     try reg.save(io, cfg.data_dir);
     try stderr.print("{s}::{s} Removed AppImage {s}\n", .{ color.bold_foreground_green, color.reset, id });
     try stderr.flush();
@@ -853,7 +917,10 @@ pub fn updateAll(
                     try stderr.flush();
                     const gh_spec = try std.fmt.allocPrint(allocator, "gh:{s}", .{repo});
                     defer allocator.free(gh_spec);
-                    try install(allocator, io, environ_map, cfg, gh_spec, stderr);
+                    install(allocator, io, environ_map, cfg, gh_spec, stderr) catch |err| {
+                        try stderr.print("warning: failed updating AppImage {s} ({t})\n", .{ e.id, err });
+                        continue;
+                    };
                     updated += 1;
                 }
             }

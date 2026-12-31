@@ -173,9 +173,26 @@ pub fn writeHighlighted(
     if (in_base) try w.writeAll(pal.reset);
 }
 
+pub fn writeSanitized(w: *Io.Writer, s: []const u8) !void {
+    for (s) |ch| {
+        if (ch == '\n' or ch == '\t') {
+            try w.writeByte(ch);
+        } else if (ch < 0x20 or ch == 0x7f) {
+            continue;
+        } else {
+            try w.writeByte(ch);
+        }
+    }
+}
+
 pub fn isCriticalPkg(name: []const u8) bool {
     const exact = [_][]const u8{
-        "niri", "sddm", "plymouth", "glibc", "limine", "mkinitcpio", "pipewire", "pacman", "openssl",
+        "base",     "filesystem", "bash",       "coreutils",  "cryptsetup",
+        "lvm2",     "grub",       "efibootmgr", "dracut",     "booster",
+        "sudo",     "util-linux", "openssh",    "iproute2",   "networkmanager",
+        "dbus",     "polkit",     "gcc-libs",   "niri",       "sddm",
+        "plymouth", "glibc",      "limine",     "mkinitcpio", "pipewire",
+        "pacman",   "openssl",
     };
     for (exact) |e| {
         if (std.ascii.eqlIgnoreCase(name, e)) return true;

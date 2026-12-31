@@ -192,6 +192,8 @@ Devel = true               # Track -git/-hg/-svn/-bzr/-darcs/-cvs/-fossil packag
 AppImageUpgrade = true     # Include managed AppImages during `zap` / `zap -Syu`
 SkillIndexUrl = https://raw.githubusercontent.com/Luxion-AI/zap-skills/main/index.json
 SkillTargets = auto        # auto | agents | gemini | claude | all (comma-separated)
+# SkillPublicKey = <64-hex Ed25519 public key>
+# RequireSkillSignature = false
 CacheTtlSeconds = 3600     # Background stale-while-revalidate interval
 SudoBin = sudo             # Privilege helper (sudo or doas)
 ```

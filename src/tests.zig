@@ -10,6 +10,7 @@ test {
     _ = @import("AppImage/Registry.zig");
     _ = @import("Args.zig");
     _ = @import("Audit.zig");
+    _ = @import("AurHotIndex.zig");
     _ = @import("AurIndex.zig");
     _ = @import("BuildOverlay.zig");
     _ = @import("Config.zig");
@@ -17,6 +18,8 @@ test {
     _ = @import("News.zig");
     _ = @import("Pacman.zig");
     _ = @import("Pkgbuild.zig");
+    _ = @import("PkgbuildGuard.zig");
+    _ = @import("Preflight.zig");
     _ = @import("Request.zig");
     _ = @import("Skill.zig");
     _ = @import("SudoLoop.zig");

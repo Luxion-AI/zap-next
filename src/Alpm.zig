@@ -299,14 +299,6 @@ pub const LocalStats = struct {
     }
 };
 
-fn freeAlpmStrList(list: [*c]alpm.alpm_list_t) void {
-    var n = list;
-    while (n != null) : (n = n.*.next) {
-        if (n.*.data) |ptr| std.c.free(ptr);
-    }
-    alpm.alpm_list_free(list);
-}
-
 /// True if an installed package belongs to any group listed in `ignore_groups`.
 pub fn isPkgInIgnoredGroup(self: *Alpm, name: []const u8, ignore_groups: []const []const u8) Allocator.Error!bool {
     if (ignore_groups.len == 0) return false;
@@ -325,6 +317,20 @@ pub fn isPkgInIgnoredGroup(self: *Alpm, name: []const u8, ignore_groups: []const
     return false;
 }
 
+/// Add all `dep.name` entries from an alpm_list_t of `alpm_depend_t*` into `set`.
+fn addDepNames(allocator: Allocator, set: *std.StringHashMapUnmanaged(void), list: [*c]alpm.alpm_list_t) Allocator.Error!void {
+    var n = list;
+    while (n != null) : (n = n.*.next) {
+        if (n.*.data) |ptr| {
+            const dep: *const alpm.alpm_depend_t = @ptrCast(@alignCast(ptr));
+            if (dep.name != null) {
+                const name = std.mem.span(dep.name);
+                if (!set.contains(name)) try set.put(allocator, try allocator.dupe(u8, name), {});
+            }
+        }
+    }
+}
+
 pub fn collectStats(self: *Alpm, allocator: Allocator, top_n: usize) Allocator.Error!LocalStats {
     var stats: LocalStats = .{};
     var sizes: std.ArrayList(PkgSize) = .empty;
@@ -334,6 +340,21 @@ pub fn collectStats(self: *Alpm, allocator: Allocator, top_n: usize) Allocator.E
             allocator.free(p.version);
         }
         sizes.deinit(allocator);
+    }
+
+    // O(N) reverse-dependency pass over borrowed libalpm lists (replaces O(N^2) alpm_pkg_compute_requiredby).
+    var referenced: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = referenced.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        referenced.deinit(allocator);
+    }
+
+    var pass1 = alpm.alpm_db_get_pkgcache(self.local_db);
+    while (pass1 != null) : (pass1 = pass1.*.next) {
+        const pkg: *alpm.alpm_pkg_t = @ptrCast(pass1.*.data.?);
+        try addDepNames(allocator, &referenced, alpm.alpm_pkg_get_depends(pkg));
+        try addDepNames(allocator, &referenced, alpm.alpm_pkg_get_optdepends(pkg));
     }
 
     var node = alpm.alpm_db_get_pkgcache(self.local_db);
@@ -350,15 +371,20 @@ pub fn collectStats(self: *Alpm, allocator: Allocator, top_n: usize) Allocator.E
             stats.explicit += 1;
         } else {
             stats.deps += 1;
-            const req = alpm.alpm_pkg_compute_requiredby(pkg);
-            const has_req = req != null;
-            if (req != null) freeAlpmStrList(req);
-            if (!has_req) {
-                const opt = alpm.alpm_pkg_compute_optionalfor(pkg);
-                const has_opt = opt != null;
-                if (opt != null) freeAlpmStrList(opt);
-                if (!has_opt) stats.orphans += 1;
+            var used = referenced.contains(name);
+            if (!used) {
+                var prov = alpm.alpm_pkg_get_provides(pkg);
+                while (prov != null) : (prov = prov.*.next) {
+                    if (prov.*.data) |ptr| {
+                        const dep: *const alpm.alpm_depend_t = @ptrCast(@alignCast(ptr));
+                        if (dep.name != null and referenced.contains(std.mem.span(dep.name))) {
+                            used = true;
+                            break;
+                        }
+                    }
+                }
             }
+            if (!used) stats.orphans += 1;
         }
         if (!try self.isInSyncDbs(name)) stats.foreign += 1;
 
