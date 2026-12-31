@@ -1879,8 +1879,9 @@ fn runSkill(
     switch (args.skill_action) {
         .help => {
             try stdout.writeAll(
-                \\usage: zap skill <sync|search|install|list|info|scan|update|rollback|remove|doctor> [args...]
-                \\  options: --target=<agents|gemini|opencode|claude|all>  --skip-review  --noconfirm  --json  -q
+                \\usage: zap skill <sync|search|install|list|info|scan|update|rollback|remove|targets|link|unlink|doctor> [args...]
+                \\  options: --target=<auto|all|agents|antigravity|gemini|opencode|claude|codex|cursor|windsurf|cline|roo|copilot|goose|amp|factory|kiro|trae|qwen|continue|path:/abs/dir>
+                \\           --skip-review  --noconfirm  --json  -q
                 \\
             );
             return 0;
@@ -1930,6 +1931,21 @@ fn runSkill(
         .remove => {
             if (args.pkgs.items.len == 0) return error.MissingSkillId;
             for (args.pkgs.items) |id| try Skill.removeSkill(allocator, io, cfg, id, pal, stderr);
+            return 0;
+        },
+        .targets => {
+            try Skill.listTargets(allocator, io, cfg, args.quiet, args.json, pal, stdout);
+            return 0;
+        },
+        .link => {
+            const target_id: ?[]const u8 = if (args.pkgs.items.len > 0) args.pkgs.items[0] else null;
+            try Skill.linkSkills(allocator, io, cfg, target_id, args.skill_target, pal, stderr);
+            return 0;
+        },
+        .unlink => {
+            if (args.pkgs.items.len == 0) return error.MissingSkillId;
+            const tspec = args.skill_target orelse return error.MissingSkillTarget;
+            try Skill.unlinkSkill(allocator, io, cfg, args.pkgs.items[0], tspec, pal, stderr);
             return 0;
         },
         .doctor => {

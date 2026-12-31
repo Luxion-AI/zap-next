@@ -70,7 +70,12 @@ if "$ZAP" --needed -Sy demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO"; then
     exit 1
 fi
 ("$ZAP" --needed -Sy demo-pkg < /dev/null 2>&1 || true) | grep -q "Partial upgrade detected"
-"$ZAP" --needed -R demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO:pacman --needed -R demo-pkg"
+# Regression: --needed -R invokes sudo for non-root and skips sudo when already root (e.g. CI container)
+if [ "$(id -u)" -ne 0 ]; then
+    "$ZAP" --needed -R demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO:pacman --needed -R demo-pkg"
+else
+    "$ZAP" --needed -R demo-pkg < /dev/null 2>&1 | grep -q "FAKE_PACMAN:--needed -R demo-pkg"
+fi
 # Regression: -Syu <pkg> forwards <pkg> instead of dropping it
 "$ZAP" -Syu extra/ripgrep < /dev/null 2>&1 | grep -q "FAKE_PACMAN:-Syu -- extra/ripgrep"
 # Regression: --chroot on unsupported commands fails loudly
@@ -185,6 +190,21 @@ SKILL
 "$ZAP" skill info demo-skill | grep -q "demo-skill"
 "$ZAP" skill scan demo-skill | grep -q "0 risky patterns"
 test -L "$TMP/home/.agents/skills/demo-skill"
+# Adaptive multi-agent harness targets: list, link to new harness/custom path, unlink cleanly
+"$ZAP" skill targets | grep -q "codex"
+"$ZAP" skill targets --json | grep -q '"id": "antigravity"'
+"$ZAP" skill link demo-skill --target=codex 2>/dev/null
+test -L "$TMP/home/.codex/skills/demo-skill"
+"$ZAP" skill unlink demo-skill --target=codex 2>/dev/null
+test ! -e "$TMP/home/.codex/skills/demo-skill"
+"$ZAP" skill link demo-skill --target="path:$TMP/custom-agent/skills" 2>/dev/null
+test -L "$TMP/custom-agent/skills/demo-skill"
+"$ZAP" skill unlink demo-skill --target="path:$TMP/custom-agent/skills" 2>/dev/null
+test ! -e "$TMP/custom-agent/skills/demo-skill"
+if "$ZAP" skill install "$TMP/demo-skill" --target="path:$TMP/../escape" --skip-review 2>/dev/null; then
+    echo "FAIL: expected traversal rejection for custom skill target path" >&2
+    exit 1
+fi
 "$ZAP" skill install "$TMP/demo-skill" --target=agents --skip-review 2>/dev/null
 "$ZAP" skill rollback demo-skill 2>&1 | grep -q "Rolled back skill demo-skill"
 "$ZAP" skill remove demo-skill 2>/dev/null

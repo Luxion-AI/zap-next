@@ -106,6 +106,9 @@ pub const SkillAction = enum {
     update,
     rollback,
     remove,
+    targets,
+    link,
+    unlink,
     doctor,
 };
 
@@ -218,6 +221,12 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
             self.skill_action = .rollback;
         } else if (mem.eql(u8, sub, "remove") or mem.eql(u8, sub, "rm") or mem.eql(u8, sub, "uninstall")) {
             self.skill_action = .remove;
+        } else if (mem.eql(u8, sub, "targets") or mem.eql(u8, sub, "harnesses") or mem.eql(u8, sub, "agents")) {
+            self.skill_action = .targets;
+        } else if (mem.eql(u8, sub, "link") or mem.eql(u8, sub, "sync-links")) {
+            self.skill_action = .link;
+        } else if (mem.eql(u8, sub, "unlink")) {
+            self.skill_action = .unlink;
         } else if (mem.eql(u8, sub, "doctor")) {
             self.skill_action = .doctor;
         } else {

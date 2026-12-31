@@ -100,6 +100,234 @@ pub const Finding = struct {
     }
 };
 
+pub const AgentTarget = struct {
+    id: []const u8,
+    aliases: []const []const u8 = &.{},
+    label: []const u8,
+    skills_rel: []const u8,
+    detect_rels: []const []const u8,
+};
+
+pub const agent_targets = [_]AgentTarget{
+    .{
+        .id = "agents",
+        .label = "Open Standard / Universal",
+        .skills_rel = ".agents/skills",
+        .detect_rels = &.{ ".agents/skills", ".agents" },
+    },
+    .{
+        .id = "antigravity",
+        .aliases = &.{"agy"},
+        .label = "Google Antigravity",
+        .skills_rel = ".gemini/config/skills",
+        .detect_rels = &.{ ".gemini/config/skills", ".gemini/antigravity", ".gemini/antigravity-cli" },
+    },
+    .{
+        .id = "gemini",
+        .aliases = &.{"gemini-cli"},
+        .label = "Gemini CLI",
+        .skills_rel = ".gemini/skills",
+        .detect_rels = &.{".gemini/skills"},
+    },
+    .{
+        .id = "opencode",
+        .label = "OpenCode",
+        .skills_rel = ".config/opencode/skills",
+        .detect_rels = &.{ ".config/opencode/skills", ".config/opencode" },
+    },
+    .{
+        .id = "claude",
+        .aliases = &.{"claude-code"},
+        .label = "Claude Code",
+        .skills_rel = ".claude/skills",
+        .detect_rels = &.{ ".claude/skills", ".claude" },
+    },
+    .{
+        .id = "codex",
+        .label = "OpenAI Codex CLI",
+        .skills_rel = ".codex/skills",
+        .detect_rels = &.{ ".codex/skills", ".codex" },
+    },
+    .{
+        .id = "cursor",
+        .label = "Cursor",
+        .skills_rel = ".cursor/skills",
+        .detect_rels = &.{ ".cursor/skills", ".cursor" },
+    },
+    .{
+        .id = "windsurf",
+        .label = "Windsurf (Codeium)",
+        .skills_rel = ".codeium/windsurf/skills",
+        .detect_rels = &.{ ".codeium/windsurf/skills", ".codeium/windsurf" },
+    },
+    .{
+        .id = "cline",
+        .label = "Cline",
+        .skills_rel = ".cline/skills",
+        .detect_rels = &.{ ".cline/skills", ".cline" },
+    },
+    .{
+        .id = "roo",
+        .aliases = &.{"roo-code"},
+        .label = "Roo Code",
+        .skills_rel = ".roo/skills",
+        .detect_rels = &.{ ".roo/skills", ".roo" },
+    },
+    .{
+        .id = "copilot",
+        .aliases = &.{"github-copilot"},
+        .label = "GitHub Copilot",
+        .skills_rel = ".copilot/skills",
+        .detect_rels = &.{ ".copilot/skills", ".copilot" },
+    },
+    .{
+        .id = "goose",
+        .label = "Block Goose",
+        .skills_rel = ".config/goose/skills",
+        .detect_rels = &.{ ".config/goose/skills", ".config/goose" },
+    },
+    .{
+        .id = "amp",
+        .label = "Amp",
+        .skills_rel = ".config/agents/skills",
+        .detect_rels = &.{ ".config/agents/skills", ".config/amp" },
+    },
+    .{
+        .id = "factory",
+        .aliases = &.{"droid"},
+        .label = "Factory Droid",
+        .skills_rel = ".factory/skills",
+        .detect_rels = &.{ ".factory/skills", ".factory" },
+    },
+    .{
+        .id = "kiro",
+        .label = "Kiro",
+        .skills_rel = ".kiro/skills",
+        .detect_rels = &.{ ".kiro/skills", ".kiro" },
+    },
+    .{
+        .id = "trae",
+        .label = "Trae",
+        .skills_rel = ".trae/skills",
+        .detect_rels = &.{ ".trae/skills", ".trae" },
+    },
+    .{
+        .id = "qwen",
+        .aliases = &.{"qwen-code"},
+        .label = "Qwen Code",
+        .skills_rel = ".qwen/skills",
+        .detect_rels = &.{ ".qwen/skills", ".qwen" },
+    },
+    .{
+        .id = "continue",
+        .label = "Continue",
+        .skills_rel = ".continue/skills",
+        .detect_rels = &.{ ".continue/skills", ".continue" },
+    },
+};
+
+pub fn matchAgentTarget(tok: []const u8) ?*const AgentTarget {
+    for (&agent_targets) |*t| {
+        if (std.ascii.eqlIgnoreCase(t.id, tok)) return t;
+        for (t.aliases) |a| {
+            if (std.ascii.eqlIgnoreCase(a, tok)) return t;
+        }
+    }
+    return null;
+}
+
+fn isTargetDetected(allocator: Allocator, io: Io, home: []const u8, t: *const AgentTarget) bool {
+    for (t.detect_rels) |rel| {
+        const full = Dir.path.join(allocator, &.{ home, rel }) catch continue;
+        defer allocator.free(full);
+        if (Dir.accessAbsolute(io, full, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn targetIdForPath(allocator: Allocator, home: []const u8, symlink_path: []const u8) ?[]const u8 {
+    const parent = Dir.path.dirname(symlink_path) orelse return null;
+    for (&agent_targets) |*t| {
+        const expected = Dir.path.join(allocator, &.{ home, t.skills_rel }) catch continue;
+        defer allocator.free(expected);
+        if (mem.eql(u8, parent, expected)) return t.id;
+    }
+    return null;
+}
+
+fn appendUniquePath(allocator: Allocator, list: *std.ArrayList([]const u8), path: []u8) !void {
+    for (list.items) |existing| {
+        if (mem.eql(u8, existing, path)) {
+            allocator.free(path);
+            return;
+        }
+    }
+    try list.append(allocator, path);
+}
+
+fn resolveCustomTargetPath(allocator: Allocator, home: []const u8, raw_tok: []const u8) ![]u8 {
+    const raw = if (mem.startsWith(u8, raw_tok, "path:")) raw_tok["path:".len..] else raw_tok;
+    const trimmed = mem.trimEnd(u8, raw, "/");
+    if (trimmed.len == 0) return error.InvalidSkillTarget;
+    const expanded = if (mem.startsWith(u8, trimmed, "~/"))
+        try Dir.path.join(allocator, &.{ home, trimmed[2..] })
+    else if (Dir.path.isAbsolute(trimmed))
+        try allocator.dupe(u8, trimmed)
+    else
+        return error.InvalidSkillTarget;
+    errdefer allocator.free(expanded);
+    var comps = mem.splitScalar(u8, expanded, '/');
+    while (comps.next()) |comp| {
+        if (mem.eql(u8, comp, "..")) return error.InvalidSkillTarget;
+    }
+    return expanded;
+}
+
+fn hashSkillDirHex(allocator: Allocator, io: Io, root_path: []const u8) ![]u8 {
+    var rels: std.ArrayList([]u8) = .empty;
+    defer {
+        for (rels.items) |r| allocator.free(r);
+        rels.deinit(allocator);
+    }
+    var dir = try Dir.openDirAbsolute(io, root_path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walkSelectively(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            if (!mem.startsWith(u8, entry.basename, ".")) try walker.enter(io, entry);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        if (mem.startsWith(u8, entry.basename, ".")) continue;
+        try rels.append(allocator, try allocator.dupe(u8, entry.path));
+    }
+    mem.sort([]u8, rels.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return mem.lessThan(u8, a, b);
+        }
+    }.less);
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (rels.items) |rel| {
+        const data = try dir.readFileAlloc(io, rel, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(data);
+        var len_buf: [8]u8 = undefined;
+        mem.writeInt(u64, &len_buf, data.len, .little);
+        hasher.update(rel);
+        hasher.update("\x00");
+        hasher.update(&len_buf);
+        hasher.update(data);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+}
+
+pub fn shouldRejectIndexRollback(old_seq: u64, new_seq: u64) bool {
+    return old_seq > 0 and new_seq < old_seq;
+}
+
 pub fn isSafeSkillId(id: []const u8) bool {
     if (id.len == 0 or id.len > 64) return false;
     if (!std.ascii.isLower(id[0]) and !std.ascii.isDigit(id[0])) return false;
@@ -525,7 +753,7 @@ pub fn syncIndex(allocator: Allocator, io: Io, cfg: *const Config) !usize {
 
     const new_seq = parseIndexSequence(allocator, resp.body);
     const old_seq = loadSequence(allocator, io, cfg.cache_dir);
-    if (new_seq > 0 and old_seq > 0 and new_seq < old_seq) {
+    if (shouldRejectIndexRollback(old_seq, new_seq)) {
         return error.IndexRollbackDetected;
     }
 
@@ -623,14 +851,10 @@ fn resolveTargetDirs(allocator: Allocator, io: Io, cfg: *const Config, spec_opt:
         dirs.deinit(allocator);
     }
     const spec = spec_opt orelse cfg.skill_targets orelse "auto";
-    if (mem.eql(u8, spec, "auto")) {
-        const candidates = [_][]const u8{ ".agents/skills", ".gemini/config/skills", ".config/opencode/skills" };
-        for (candidates) |rel| {
-            const full = try Dir.path.join(allocator, &.{ cfg.home, rel });
-            if (Dir.accessAbsolute(io, full, .{})) |_| {
-                try dirs.append(allocator, full);
-            } else |_| {
-                allocator.free(full);
+    if (mem.eql(u8, spec, "auto") or mem.eql(u8, spec, "detected")) {
+        for (&agent_targets) |*t| {
+            if (isTargetDetected(allocator, io, cfg.home, t)) {
+                try appendUniquePath(allocator, &dirs, try Dir.path.join(allocator, &.{ cfg.home, t.skills_rel }));
             }
         }
         if (dirs.items.len == 0) {
@@ -642,18 +866,20 @@ fn resolveTargetDirs(allocator: Allocator, io: Io, cfg: *const Config, spec_opt:
     var it = mem.tokenizeAny(u8, spec, ", ");
     while (it.next()) |tok| {
         if (mem.eql(u8, tok, "all")) {
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".agents/skills" }));
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".gemini/config/skills" }));
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".config/opencode/skills" }));
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".claude/skills" }));
-        } else if (mem.eql(u8, tok, "agents")) {
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".agents/skills" }));
-        } else if (mem.eql(u8, tok, "gemini") or mem.eql(u8, tok, "antigravity")) {
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".gemini/config/skills" }));
-        } else if (mem.eql(u8, tok, "opencode")) {
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".config/opencode/skills" }));
-        } else if (mem.eql(u8, tok, "claude")) {
-            try dirs.append(allocator, try Dir.path.join(allocator, &.{ cfg.home, ".claude/skills" }));
+            for (&agent_targets) |*t| {
+                try appendUniquePath(allocator, &dirs, try Dir.path.join(allocator, &.{ cfg.home, t.skills_rel }));
+            }
+        } else if (mem.eql(u8, tok, "auto") or mem.eql(u8, tok, "detected")) {
+            for (&agent_targets) |*t| {
+                if (isTargetDetected(allocator, io, cfg.home, t)) {
+                    try appendUniquePath(allocator, &dirs, try Dir.path.join(allocator, &.{ cfg.home, t.skills_rel }));
+                }
+            }
+        } else if (matchAgentTarget(tok)) |t| {
+            try appendUniquePath(allocator, &dirs, try Dir.path.join(allocator, &.{ cfg.home, t.skills_rel }));
+        } else if (mem.startsWith(u8, tok, "path:") or mem.startsWith(u8, tok, "~/") or Dir.path.isAbsolute(tok)) {
+            const custom = try resolveCustomTargetPath(allocator, cfg.home, tok);
+            try appendUniquePath(allocator, &dirs, custom);
         } else {
             return error.InvalidSkillTarget;
         }
@@ -845,9 +1071,7 @@ pub fn install(
         version_owned = try allocator.dupe(u8, parseSkillMdVersion(smd));
         src_owned = try allocator.dupe(u8, source);
         scan_status_owned = try allocator.dupe(u8, "local");
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(smd, &digest, .{});
-        sha_owned = try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+        sha_owned = try hashSkillDirHex(allocator, io, stage_label);
     } else {
         if (!isSafeSkillId(source)) return error.InvalidSkillId;
         const idx_items = loadIndex(allocator, io, cfg.cache_dir) catch blk: {
@@ -1180,13 +1404,24 @@ pub fn listSkills(allocator: Allocator, io: Io, cfg: *const Config, quiet: bool,
         for (entries.items) |e| try stdout.print("{s}\n", .{e.id});
         return;
     }
-    try stdout.print("  {s}{s:<24} {s:<10} {s:<12} {s:<7} {s}{s}\n", .{ pal.bold, "ID", "VERSION", "SCAN", "LINKS", "SHA256", pal.reset });
-    try stdout.print("  {s}──────────────────────────────────────────────────────────────────{s}\n", .{ pal.dim, pal.reset });
+    try stdout.print("  {s}{s:<22} {s:<9} {s:<16} {s:<12} {s}{s}\n", .{ pal.bold, "ID", "VERSION", "SCAN", "SHA256", "TARGETS", pal.reset });
+    try stdout.print("  {s}──────────────────────────────────────────────────────────────────────────────{s}\n", .{ pal.dim, pal.reset });
     for (entries.items) |e| {
         const short_sha = if (e.sha256.len >= 12) e.sha256[0..12] else e.sha256;
         const scol = if (mem.eql(u8, e.scan_status, "verified")) pal.green else pal.yellow;
-        try stdout.print("  {s}{s:<24}{s} {s:<10} {s}{s:<12}{s} {d:<7} {s}{s}{s}\n", .{
-            pal.cyan, e.id, pal.reset, e.version, scol, e.scan_status, pal.reset, e.symlinks.len, pal.dim, short_sha, pal.reset,
+        var tbuf: std.ArrayList(u8) = .empty;
+        defer tbuf.deinit(allocator);
+        for (e.symlinks, 0..) |sym, idx| {
+            if (idx > 0) try tbuf.appendSlice(allocator, ",");
+            if (targetIdForPath(allocator, cfg.home, sym)) |tid| {
+                try tbuf.appendSlice(allocator, tid);
+            } else {
+                try tbuf.appendSlice(allocator, "custom");
+            }
+        }
+        const tstr = if (tbuf.items.len > 0) tbuf.items else "(none)";
+        try stdout.print("  {s}{s:<22}{s} {s:<9} {s}{s:<16}{s} {s}{s:<12}{s} {s}\n", .{
+            pal.cyan, e.id, pal.reset, e.version, scol, e.scan_status, pal.reset, pal.dim, short_sha, pal.reset, tstr,
         });
     }
 }
@@ -1213,10 +1448,21 @@ pub fn searchIndex(allocator: Allocator, io: Io, cfg: *const Config, query: []co
             try stdout.print("{s}\n", .{s.id});
         } else {
             const scol = if (mem.eql(u8, s.scan_status, "verified")) pal.green else pal.yellow;
-            try stdout.print("{s}skill/{s}{s}{s} {s}{s}{s} {s}[{s}]{s}\n", .{
-                pal.magenta, pal.bold, s.id, pal.reset, pal.green, s.version, pal.reset, scol, s.scan_status, pal.reset,
+            var cbuf: std.ArrayList(u8) = .empty;
+            defer cbuf.deinit(allocator);
+            if (s.capabilities.shell) try cbuf.appendSlice(allocator, "shell,");
+            if (s.capabilities.network) try cbuf.appendSlice(allocator, "net,");
+            if (s.capabilities.filesystem_write) try cbuf.appendSlice(allocator, "write,");
+            if (s.capabilities.read_only) try cbuf.appendSlice(allocator, "ro,");
+            const caps_s = if (cbuf.items.len > 0) cbuf.items[0 .. cbuf.items.len - 1] else "none";
+            try stdout.print("{s}skill/{s}{s}{s} {s}{s}{s} {s}[{s}]{s} {s}[caps:{s}]{s}\n", .{
+                pal.magenta, pal.bold, s.id, pal.reset, pal.green, s.version, pal.reset, scol, s.scan_status, pal.reset, pal.dim, caps_s, pal.reset,
             });
-            if (s.description.len > 0) try stdout.print("    {s}\n", .{s.description});
+            if (s.description.len > 0) {
+                try stdout.writeAll("    ");
+                try ui.writeSanitized(stdout, s.description);
+                try stdout.writeByte('\n');
+            }
         }
     }
     if (as_json) try stdout.writeAll("]\n");
@@ -1228,30 +1474,74 @@ pub fn infoSkill(allocator: Allocator, io: Io, cfg: *const Config, id: []const u
         for (entries.items) |*e| e.deinit(allocator);
         entries.deinit(allocator);
     }
-    const ri = findRegIndex(entries.items, id) orelse return error.SkillNotFound;
-    const e = entries.items[ri];
-    try stdout.print(
-        \\Repository      : skill
-        \\ID              : {s}
-        \\Version         : {s}
-        \\Source          : {s}
-        \\Scan Status     : {s}
-        \\SHA-256         : {s}
-        \\Store Path      : {s}
-        \\Previous Backup : {s}
-        \\Symlinks        : {d}
-        \\
-    , .{
-        e.id,
-        e.version,
-        e.source,
-        e.scan_status,
-        e.sha256,
-        e.skill_dir,
-        if (e.backup_dir.len > 0) e.prev_version else "(none)",
-        e.symlinks.len,
-    });
-    for (e.symlinks) |s| try stdout.print("  -> {s}\n", .{s});
+    if (findRegIndex(entries.items, id)) |ri| {
+        const e = entries.items[ri];
+        try stdout.print(
+            \\Repository      : skill (installed)
+            \\ID              : {s}
+            \\Version         : {s}
+            \\Source          : {s}
+            \\Scan Status     : {s}
+            \\SHA-256         : {s}
+            \\Store Path      : {s}
+            \\Previous Backup : {s}
+            \\Symlinks        : {d}
+            \\
+        , .{
+            e.id,
+            e.version,
+            e.source,
+            e.scan_status,
+            e.sha256,
+            e.skill_dir,
+            if (e.backup_dir.len > 0) e.prev_version else "(none)",
+            e.symlinks.len,
+        });
+        for (e.symlinks) |s| try stdout.print("  -> {s}\n", .{s});
+        return;
+    }
+
+    const items = loadIndex(allocator, io, cfg.cache_dir) catch return error.SkillNotFound;
+    defer {
+        for (items) |*s| s.deinit(allocator);
+        allocator.free(items);
+    }
+    for (items) |s| {
+        if (!mem.eql(u8, s.id, id)) continue;
+        try stdout.print(
+            \\Repository      : skill (mirror, not installed)
+            \\ID              : {s}
+            \\Version         : {s}
+            \\Source          : {s}
+            \\Scan Status     : {s}
+            \\Scanner         : {s}
+            \\Capabilities    : shell={s} network={s} write={s} read_only={s}
+            \\Archive Size    : {d} bytes
+            \\SHA-256         : {s}
+            \\Archive URL     : {s}
+            \\
+        , .{
+            s.id,
+            s.version,
+            s.source,
+            s.scan_status,
+            if (s.scanner.len > 0) s.scanner else "(unknown)",
+            if (s.capabilities.shell) "yes" else "no",
+            if (s.capabilities.network) "yes" else "no",
+            if (s.capabilities.filesystem_write) "yes" else "no",
+            if (s.capabilities.read_only) "yes" else "no",
+            s.size_bytes,
+            s.sha256,
+            s.archive_url,
+        });
+        if (s.description.len > 0) {
+            try stdout.writeAll("Description     : ");
+            try ui.writeSanitized(stdout, s.description);
+            try stdout.writeByte('\n');
+        }
+        return;
+    }
+    return error.SkillNotFound;
 }
 
 pub fn rollbackSkill(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, pal: ui.Palette, stderr: *Io.Writer) !void {
@@ -1428,12 +1718,257 @@ pub fn cachedHealth(allocator: Allocator, io: Io, cfg: *const Config) struct { c
     return .{ .count = entries.items.len, .broken = broken, .has_index = has_index };
 }
 
+pub fn listTargets(
+    allocator: Allocator,
+    io: Io,
+    cfg: *const Config,
+    quiet: bool,
+    as_json: bool,
+    pal: ui.Palette,
+    stdout: *Io.Writer,
+) !void {
+    var entries = try loadRegistry(allocator, io, cfg.data_dir);
+    defer {
+        for (entries.items) |*e| e.deinit(allocator);
+        entries.deinit(allocator);
+    }
+
+    const TargetJson = struct {
+        id: []const u8,
+        label: []const u8,
+        path: []const u8,
+        detected: bool,
+        linked_skills: usize,
+    };
+    var rows: std.ArrayList(TargetJson) = .empty;
+    defer {
+        for (rows.items) |r| allocator.free(r.path);
+        rows.deinit(allocator);
+    }
+    for (&agent_targets) |*t| {
+        const full = try Dir.path.join(allocator, &.{ cfg.home, t.skills_rel });
+        const det = isTargetDetected(allocator, io, cfg.home, t);
+        var cnt: usize = 0;
+        for (entries.items) |e| {
+            for (e.symlinks) |sym| {
+                const parent = Dir.path.dirname(sym) orelse continue;
+                if (mem.eql(u8, parent, full)) {
+                    cnt += 1;
+                    break;
+                }
+            }
+        }
+        try rows.append(allocator, .{
+            .id = t.id,
+            .label = t.label,
+            .path = full,
+            .detected = det,
+            .linked_skills = cnt,
+        });
+    }
+
+    if (as_json) {
+        try std.json.Stringify.value(rows.items, .{ .whitespace = .indent_2 }, stdout);
+        try stdout.writeByte('\n');
+        return;
+    }
+    if (quiet) {
+        for (rows.items) |r| {
+            if (r.detected) try stdout.print("{s}\n", .{r.id});
+        }
+        return;
+    }
+    try ui.boxHeader(stdout, pal, "zap Skill Agent Targets", "Auto-detected & supported SKILL.md harness directories");
+    for (rows.items) |r| {
+        const tag = if (r.detected) "DETECTED" else "absent  ";
+        const col = if (r.detected) pal.green else pal.dim;
+        try stdout.print("  {s}[{s}]{s} {s}{s:<13}{s} {s:<26} {s}{s}{s} ({d} linked)\n", .{
+            col, tag, pal.reset, pal.bold, r.id, pal.reset, r.label, pal.dim, r.path, pal.reset, r.linked_skills,
+        });
+    }
+    try stdout.writeByte('\n');
+}
+
+pub fn linkSkills(
+    allocator: Allocator,
+    io: Io,
+    cfg: *const Config,
+    only_id: ?[]const u8,
+    target_spec: ?[]const u8,
+    pal: ui.Palette,
+    stderr: *Io.Writer,
+) !void {
+    const store_root = try skillsStoreRoot(allocator, cfg);
+    defer allocator.free(store_root);
+
+    var target_dirs = try resolveTargetDirs(allocator, io, cfg, target_spec);
+    defer {
+        for (target_dirs.items) |d| allocator.free(d);
+        target_dirs.deinit(allocator);
+    }
+
+    var entries = try loadRegistry(allocator, io, cfg.data_dir);
+    defer {
+        for (entries.items) |*e| e.deinit(allocator);
+        entries.deinit(allocator);
+    }
+    if (only_id) |want| {
+        if (findRegIndex(entries.items, want) == null) return error.SkillNotFound;
+    }
+
+    var total_added: usize = 0;
+    var skills_touched: usize = 0;
+    for (entries.items) |*e| {
+        if (only_id) |want| {
+            if (!mem.eql(u8, e.id, want)) continue;
+        }
+        if (Dir.accessAbsolute(io, e.skill_dir, .{})) |_| {} else |_| continue;
+
+        var syms: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (syms.items) |s| allocator.free(s);
+            syms.deinit(allocator);
+        }
+        for (e.symlinks) |old_s| try syms.append(allocator, try allocator.dupe(u8, old_s));
+
+        var added_here: usize = 0;
+        for (target_dirs.items) |tdir| {
+            try Dir.cwd().createDirPath(io, tdir);
+            const link_path = try Dir.path.join(allocator, &.{ tdir, e.id });
+            var safe = true;
+            if (Dir.cwd().statFile(io, link_path, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) {
+                    var rbuf: [Dir.max_path_bytes]u8 = undefined;
+                    const n = Dir.readLinkAbsolute(io, link_path, &rbuf) catch 0;
+                    if (Desktop.isPathInsideDir(rbuf[0..n], store_root)) {
+                        Dir.deleteFileAbsolute(io, link_path) catch {};
+                    } else {
+                        safe = false;
+                    }
+                } else {
+                    safe = false;
+                }
+            } else |_| {}
+            if (!safe) {
+                try stderr.print("warning: skipped existing non-zap path {s}\n", .{link_path});
+                allocator.free(link_path);
+                continue;
+            }
+            try Dir.symLinkAbsolute(io, e.skill_dir, link_path, .{});
+            var dup = false;
+            for (syms.items) |existing| {
+                if (mem.eql(u8, existing, link_path)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                allocator.free(link_path);
+            } else {
+                try syms.append(allocator, link_path);
+                added_here += 1;
+            }
+        }
+        for (e.symlinks) |old_s| allocator.free(old_s);
+        if (e.symlinks.len > 0) allocator.free(e.symlinks);
+        e.symlinks = try syms.toOwnedSlice(allocator);
+        total_added += added_here;
+        skills_touched += 1;
+    }
+    try saveRegistry(allocator, io, cfg.data_dir, entries.items);
+    try stderr.print("{s}::{s} Linked {d} skill(s) across {d} target(s) ({d} new symlink(s)).\n", .{
+        pal.green, pal.reset, skills_touched, target_dirs.items.len, total_added,
+    });
+    try stderr.flush();
+}
+
+pub fn unlinkSkill(
+    allocator: Allocator,
+    io: Io,
+    cfg: *const Config,
+    id: []const u8,
+    target_spec: []const u8,
+    pal: ui.Palette,
+    stderr: *Io.Writer,
+) !void {
+    const store_root = try skillsStoreRoot(allocator, cfg);
+    defer allocator.free(store_root);
+
+    var target_dirs = try resolveTargetDirs(allocator, io, cfg, target_spec);
+    defer {
+        for (target_dirs.items) |d| allocator.free(d);
+        target_dirs.deinit(allocator);
+    }
+
+    var entries = try loadRegistry(allocator, io, cfg.data_dir);
+    defer {
+        for (entries.items) |*e| e.deinit(allocator);
+        entries.deinit(allocator);
+    }
+    const ri = findRegIndex(entries.items, id) orelse return error.SkillNotFound;
+    var e = &entries.items[ri];
+
+    var kept: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (kept.items) |s| allocator.free(s);
+        kept.deinit(allocator);
+    }
+    var removed_cnt: usize = 0;
+    for (e.symlinks) |sym| {
+        const parent = Dir.path.dirname(sym) orelse "";
+        var match_target = false;
+        for (target_dirs.items) |tdir| {
+            if (mem.eql(u8, parent, tdir)) {
+                match_target = true;
+                break;
+            }
+        }
+        if (match_target) {
+            var rbuf: [Dir.max_path_bytes]u8 = undefined;
+            if (Dir.readLinkAbsolute(io, sym, &rbuf)) |n| {
+                if (Desktop.isPathInsideDir(rbuf[0..n], store_root)) {
+                    Dir.deleteFileAbsolute(io, sym) catch {};
+                    removed_cnt += 1;
+                    continue;
+                }
+            } else |_| {
+                removed_cnt += 1;
+                continue;
+            }
+        }
+        try kept.append(allocator, try allocator.dupe(u8, sym));
+    }
+    for (e.symlinks) |old_s| allocator.free(old_s);
+    if (e.symlinks.len > 0) allocator.free(e.symlinks);
+    e.symlinks = try kept.toOwnedSlice(allocator);
+    try saveRegistry(allocator, io, cfg.data_dir, entries.items);
+    try stderr.print("{s}::{s} Unlinked {d} symlink(s) for skill {s}.\n", .{ pal.green, pal.reset, removed_cnt, id });
+    try stderr.flush();
+}
+
 pub fn doctorSkill(allocator: Allocator, io: Io, environ_map: *const std.process.Environ.Map, cfg: *const Config, pal: ui.Palette, stdout: *Io.Writer) !void {
     const h = cachedHealth(allocator, io, cfg);
+    var det_buf: std.ArrayList(u8) = .empty;
+    defer det_buf.deinit(allocator);
+    var det_count: usize = 0;
+    for (&agent_targets) |*t| {
+        if (isTargetDetected(allocator, io, cfg.home, t)) {
+            if (det_count > 0) try det_buf.appendSlice(allocator, ", ");
+            try det_buf.appendSlice(allocator, t.id);
+            det_count += 1;
+        }
+    }
+    var det_summary: [256]u8 = undefined;
+    const det_str = std.fmt.bufPrint(&det_summary, "{d} detected ({s})", .{
+        det_count,
+        if (det_buf.items.len > 0) det_buf.items else "none yet — run `zap skill targets`",
+    }) catch "";
+
     try ui.boxHeader(stdout, pal, "zap Skill Doctor", "Verified Mirror, Store, Targets & SkillSpector");
     try ui.statusRow(stdout, pal, .ok, "Skill mirror URL", indexUrl(cfg));
     try ui.statusRow(stdout, pal, if (h.has_index) .ok else .opt, "skills-index.json", if (h.has_index) "cached" else "missing (run `zap skill sync`)");
     try ui.statusRow(stdout, pal, if (cfg.skill_public_key != null) .ok else .opt, "Ed25519 signature", if (cfg.skill_public_key != null) "SkillPublicKey configured (enforced)" else "unset (set SkillPublicKey in zap.conf)");
+    try ui.statusRow(stdout, pal, if (det_count > 0) .ok else .opt, "Agent harnesses", det_str);
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "skillspector")) .ok else .opt, "skillspector", "NVIDIA SkillSpector (`uv tool install skillspector`)");
     var mb: [64]u8 = undefined;
     try ui.statusRow(stdout, pal, if (h.broken == 0) .ok else .warn, "Managed skills", std.fmt.bufPrint(&mb, "{d} installed · {d} broken", .{ h.count, h.broken }) catch "");
@@ -1500,4 +2035,60 @@ test "verifyEd25519Hex validates authentic signatures and rejects tampered paylo
     try testing.expect(verifyEd25519Hex(msg, &sig_hex, &pk_hex));
     try testing.expect(!verifyEd25519Hex("{\"schema\":1,\"skills\":[evil]}\n", &sig_hex, &pk_hex));
     try testing.expect(!verifyEd25519Hex(msg, "deadbeef", &pk_hex));
+}
+
+test "adaptive agent targets, custom paths, rollback guard, and full-dir hash" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [Dir.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+
+    try tmp.dir.createDirPath(testing.io, ".codex");
+    try tmp.dir.createDirPath(testing.io, ".config/opencode");
+    try tmp.dir.createDirPath(testing.io, ".gemini/antigravity-cli");
+
+    const cfg: Config = .{
+        .home = root,
+        .cache_dir = root,
+        .config_dir = root,
+        .data_dir = root,
+        .bin_dir = root,
+        .apps_dir = root,
+        .appimage_dir = root,
+    };
+
+    var auto_dirs = try resolveTargetDirs(testing.allocator, testing.io, &cfg, "auto");
+    defer {
+        for (auto_dirs.items) |d| testing.allocator.free(d);
+        auto_dirs.deinit(testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 3), auto_dirs.items.len);
+
+    var alias_dirs = try resolveTargetDirs(testing.allocator, testing.io, &cfg, "agy,claude-code,codex,codex");
+    defer {
+        for (alias_dirs.items) |d| testing.allocator.free(d);
+        alias_dirs.deinit(testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 3), alias_dirs.items.len);
+    try testing.expect(matchAgentTarget("droid") != null);
+    try testing.expect(matchAgentTarget("github-copilot") != null);
+    try testing.expectError(error.InvalidSkillTarget, resolveTargetDirs(testing.allocator, testing.io, &cfg, "path:/tmp/../evil"));
+
+    try testing.expect(shouldRejectIndexRollback(3, 2));
+    try testing.expect(shouldRejectIndexRollback(3, 0));
+    try testing.expect(!shouldRejectIndexRollback(3, 3));
+    try testing.expect(!shouldRejectIndexRollback(0, 1));
+
+    try tmp.dir.createDirPath(testing.io, "skill/scripts");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "skill/SKILL.md", .data = "# Demo\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "skill/scripts/run.sh", .data = "echo v1\n" });
+    const sroot = try Dir.path.join(testing.allocator, &.{ root, "skill" });
+    defer testing.allocator.free(sroot);
+    const h1 = try hashSkillDirHex(testing.allocator, testing.io, sroot);
+    defer testing.allocator.free(h1);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "skill/scripts/run.sh", .data = "echo v2\n" });
+    const h2 = try hashSkillDirHex(testing.allocator, testing.io, sroot);
+    defer testing.allocator.free(h2);
+    try testing.expect(!mem.eql(u8, h1, h2));
 }
