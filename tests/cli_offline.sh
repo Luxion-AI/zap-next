@@ -32,7 +32,7 @@ export NO_COLOR=1
 
 # 1. --help and --version
 "$ZAP" --help | grep -q "All-in-One Arch Linux Package Manager"
-"$ZAP" --version | grep -q "zap 0.2.0"
+"$ZAP" --version | grep -qE '^zap [0-9]+\.[0-9]+\.[0-9]+'
 
 # 1b. v0.2.0 doctor, stats & config run cleanly
 "$ZAP" doctor | grep -q "zap Doctor"

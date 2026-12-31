@@ -285,6 +285,7 @@ pub const LocalStats = struct {
     explicit: usize = 0,
     deps: usize = 0,
     foreign: usize = 0,
+    orphans: usize = 0,
     total_bytes: u64 = 0,
     top_largest: []PkgSize = &.{},
 
@@ -297,6 +298,32 @@ pub const LocalStats = struct {
         self.* = undefined;
     }
 };
+
+fn freeAlpmStrList(list: [*c]alpm.alpm_list_t) void {
+    var n = list;
+    while (n != null) : (n = n.*.next) {
+        if (n.*.data) |ptr| std.c.free(ptr);
+    }
+    alpm.alpm_list_free(list);
+}
+
+/// True if an installed package belongs to any group listed in `ignore_groups`.
+pub fn isPkgInIgnoredGroup(self: *Alpm, name: []const u8, ignore_groups: []const []const u8) Allocator.Error!bool {
+    if (ignore_groups.len == 0) return false;
+    const name_z = try self.allocator.dupeSentinel(u8, name, 0);
+    defer self.allocator.free(name_z);
+    const pkg = alpm.alpm_db_get_pkg(self.local_db, name_z.ptr) orelse return false;
+    var grp = alpm.alpm_pkg_get_groups(pkg);
+    while (grp != null) : (grp = grp.*.next) {
+        if (grp.*.data) |ptr| {
+            const gname = std.mem.span(@as([*:0]const u8, @ptrCast(ptr)));
+            for (ignore_groups) |ig| {
+                if (std.mem.eql(u8, gname, ig)) return true;
+            }
+        }
+    }
+    return false;
+}
 
 pub fn collectStats(self: *Alpm, allocator: Allocator, top_n: usize) Allocator.Error!LocalStats {
     var stats: LocalStats = .{};
@@ -323,6 +350,15 @@ pub fn collectStats(self: *Alpm, allocator: Allocator, top_n: usize) Allocator.E
             stats.explicit += 1;
         } else {
             stats.deps += 1;
+            const req = alpm.alpm_pkg_compute_requiredby(pkg);
+            const has_req = req != null;
+            if (req != null) freeAlpmStrList(req);
+            if (!has_req) {
+                const opt = alpm.alpm_pkg_compute_optionalfor(pkg);
+                const has_opt = opt != null;
+                if (opt != null) freeAlpmStrList(opt);
+                if (!has_opt) stats.orphans += 1;
+            }
         }
         if (!try self.isInSyncDbs(name)) stats.foreign += 1;
 

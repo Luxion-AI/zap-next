@@ -1118,10 +1118,19 @@ fn runUpgradePreview(
     var aur_n: usize = 0;
     var core_n: usize = 0;
 
+    var alpm_groups: ?Alpm = if (cfg.ignore_group.items.len > 0)
+        Alpm.init(allocator, .{ .repos = cfg.repos.items }) catch null
+    else
+        null;
+    defer if (alpm_groups) |*a| a.deinit();
+
     if (!args.filter_aur) {
         for (alpm_cache.local_records) |*rec| {
             const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
             if (lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
+            if (alpm_groups) |*a| {
+                if (a.isPkgInIgnoredGroup(lv.name(), cfg.ignore_group.items) catch false) continue;
+            }
             const nv = lv.syncNewVersion() orelse continue;
             if (repo_n == 0) try ui.section(stdout, pal, "Official Repository Updates");
             repo_n += 1;
@@ -1232,9 +1241,18 @@ fn runListUpdates(
     }.call;
 
     if (show_repo) {
+        var alpm_groups: ?Alpm = if (cfg.ignore_group.items.len > 0)
+            Alpm.init(allocator, .{ .repos = cfg.repos.items }) catch null
+        else
+            null;
+        defer if (alpm_groups) |*a| a.deinit();
+
         for (alpm_cache.local_records) |*rec| {
             const lv: AlpmCache.LocalView = .{ .cache = &alpm_cache, .rec = rec };
             if (lv.isForeign() or cfg.isIgnoredPkg(lv.name())) continue;
+            if (alpm_groups) |*a| {
+                if (a.isPkgInIgnoredGroup(lv.name(), cfg.ignore_group.items) catch false) continue;
+            }
             const new_ver = lv.syncNewVersion() orelse continue;
             try emitUpdate(stdout, pal, args.quiet, args.json, &json_first, "repo", lv.name(), lv.version(), new_ver);
             count += 1;
@@ -1338,21 +1356,36 @@ fn runCleanCache(
         0;
 
     if (args.clean_all) {
-        for ([_][]const u8{ "aur.idx", "aur.idx.stamp", "alpm.idx", "makepkg.zap.conf" }) |fname| {
+        for ([_][]const u8{ "aur.idx", "aur.idx.stamp", "alpm.idx", "makepkg.zap.conf", "arch-news.xml" }) |fname| {
             const p = try Dir.path.join(allocator, &.{ cfg.cache_dir, fname });
             defer allocator.free(p);
             Dir.deleteFileAbsolute(io, p) catch {};
         }
-        Dir.cwd().deleteTree(io, "/tmp/zap-build") catch {};
+        cleanStaleDownloadTmps(allocator, io, cfg.cache_dir);
+        BuildOverlay.cleanTmpfsBuildDir(io);
         try stderr.print(":: Cleaned zap caches in {s}\n", .{cfg.cache_dir});
     } else {
         const p = try Dir.path.join(allocator, &.{ cfg.cache_dir, "alpm.idx" });
         defer allocator.free(p);
         Dir.deleteFileAbsolute(io, p) catch {};
-        Dir.cwd().deleteTree(io, "/tmp/zap-build") catch {};
+        cleanStaleDownloadTmps(allocator, io, cfg.cache_dir);
+        BuildOverlay.cleanTmpfsBuildDir(io);
         try stderr.writeAll(":: Cleaned temporary zap build cache\n");
     }
     return rc;
+}
+
+fn cleanStaleDownloadTmps(allocator: std.mem.Allocator, io: Io, cache_dir: []const u8) void {
+    var dir = Dir.openDirAbsolute(io, cache_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (mem.startsWith(u8, entry.name, "appimage-dl") and mem.endsWith(u8, entry.name, ".tmp")) {
+            const full = Dir.path.join(allocator, &.{ cache_dir, entry.name }) catch continue;
+            defer allocator.free(full);
+            Dir.deleteFileAbsolute(io, full) catch {};
+        }
+    }
 }
 
 fn runCleanOrphans(
@@ -1735,6 +1768,9 @@ fn printCaughtError(stderr: *Io.Writer, err: anyerror) !void {
         error.ZeroResultsFromAurQuery => try stderr.writeAll("No AUR packages found\n"),
         error.SnapshotVersionMismatch => try stderr.writeAll(
             "AUR metadata and source snapshot versions disagree; retry later.\n",
+        ),
+        error.RateLimited => try stderr.writeAll(
+            "GitHub API rate limit reached (HTTP 403/429). Export GITHUB_TOKEN to raise limits.\n",
         ),
         error.UnknownHostName,
         error.NameServerFailure,

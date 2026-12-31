@@ -1,6 +1,7 @@
 //! All-in-one user-local AppImage package manager façade.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -59,6 +60,64 @@ pub fn sha256FileHex(allocator: Allocator, io: Io, path: []const u8) ![]u8 {
     return try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
 
+pub fn uniqueTmpPath(allocator: Allocator, dir: []const u8, prefix: []const u8) ![]u8 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    const pid = std.c.getpid();
+    return try std.fmt.allocPrint(allocator, "{s}/{s}-{d}-{d}.tmp", .{ dir, prefix, pid, ts.nsec });
+}
+
+/// Chunked streaming file copy (avoids loading multi-hundred-MB AppImages into RAM).
+pub fn copyFileStreaming(io: Io, src_path: []const u8, dst_path: []const u8) !void {
+    var src = if (Dir.path.isAbsolute(src_path))
+        try Dir.openFileAbsolute(io, src_path, .{})
+    else
+        try Dir.cwd().openFile(io, src_path, .{});
+    defer src.close(io);
+
+    var dst = try Dir.createFileAbsolute(io, dst_path, .{});
+    defer dst.close(io);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const n = try src.readPositionalAll(io, &buf, offset);
+        if (n == 0) break;
+        try dst.writeStreamingAll(io, buf[0..n]);
+        offset += n;
+    }
+}
+
+fn containsAnyAsciiLower(haystack: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (needle.len > haystack.len) continue;
+        var i: usize = 0;
+        const end = haystack.len - needle.len + 1;
+        outer: while (i < end) : (i += 1) {
+            for (needle, 0..) |ch, j| {
+                if (std.ascii.toLower(haystack[i + j]) != ch) continue :outer;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn assetArchScore(asset_name: []const u8) i8 {
+    const x86_tags = [_][]const u8{ "x86_64", "amd64", "x64", "x86-64" };
+    const arm64_tags = [_][]const u8{ "aarch64", "arm64" };
+    const other_tags = [_][]const u8{ "armv7", "armhf", "i686", "i386", "riscv64", "ppc64" };
+    const is_x86 = containsAnyAsciiLower(asset_name, &x86_tags);
+    const is_arm64 = containsAnyAsciiLower(asset_name, &arm64_tags);
+    const is_other = containsAnyAsciiLower(asset_name, &other_tags);
+
+    return switch (builtin.cpu.arch) {
+        .x86_64 => if (is_x86) 2 else if (is_arm64 or is_other) -1 else 1,
+        .aarch64 => if (is_arm64) 2 else if (is_x86 or is_other) -1 else 1,
+        else => 1,
+    };
+}
+
 pub fn fetchLatestGithubRelease(
     allocator: Allocator,
     environ_map: *const std.process.Environ.Map,
@@ -84,6 +143,7 @@ pub fn fetchLatestGithubRelease(
 
     if (resp.meta.status == 304) return null;
     if (resp.meta.status == 404) return error.ReleaseNotFound;
+    if (resp.meta.status == 403 or resp.meta.status == 429) return error.RateLimited;
     if (resp.meta.status < 200 or resp.meta.status >= 300) return error.HttpErrorStatus;
 
     const AssetJson = struct {
@@ -100,16 +160,16 @@ pub fn fetchLatestGithubRelease(
     defer parsed.deinit();
 
     var best: ?AssetJson = null;
+    var best_score: i8 = -1;
     for (parsed.value.assets) |asset| {
         if (!std.ascii.endsWithIgnoreCase(asset.name, ".appimage")) continue;
-        const is_x86 = mem.indexOf(u8, asset.name, "x86_64") != null or
-            mem.indexOf(u8, asset.name, "amd64") != null or
-            mem.indexOf(u8, asset.name, "x64") != null;
-        if (is_x86) {
+        const score = assetArchScore(asset.name);
+        if (score < 0) continue;
+        if (score > best_score) {
             best = asset;
-            break;
+            best_score = score;
+            if (score == 2) break;
         }
-        if (best == null) best = asset;
     }
     const chosen = best orelse return error.NoAppImageAsset;
 
@@ -163,7 +223,7 @@ pub fn install(
             return error.ReleaseNotFound;
         defer rel.deinit(allocator);
 
-        const dl_tmp = try std.fmt.allocPrint(allocator, "{s}/appimage-dl.tmp", .{cfg.cache_dir});
+        const dl_tmp = try uniqueTmpPath(allocator, cfg.cache_dir, "appimage-dl");
         tmp_file = dl_tmp;
         try stderr.print("{s}::{s} Downloading {s} ({s})...\n", .{
             color.bold_foreground_blue,
@@ -187,7 +247,7 @@ pub fn install(
         display_name = try allocator.dupe(u8, repo[(mem.indexOfScalar(u8, repo, '/') orelse 0) + @as(usize, if (mem.indexOfScalar(u8, repo, '/') != null) 1 else 0) ..]);
     } else if (mem.startsWith(u8, source, "https://") or mem.startsWith(u8, source, "http://")) {
         kind = .url;
-        const dl_tmp = try std.fmt.allocPrint(allocator, "{s}/appimage-dl.tmp", .{cfg.cache_dir});
+        const dl_tmp = try uniqueTmpPath(allocator, cfg.cache_dir, "appimage-dl");
         tmp_file = dl_tmp;
         try stderr.print("{s}::{s} Downloading {s}...\n", .{
             color.bold_foreground_blue,
@@ -248,17 +308,19 @@ pub fn install(
     const final_path = try std.fmt.allocPrint(allocator, "{s}/{s}.AppImage", .{ cfg.appimage_dir, id });
     defer allocator.free(final_path);
 
-    // Copy/move atomically into ~/.local/share/zap/appimages/<id>.AppImage
+    // Move downloaded temp file or stream-copy local file atomically into appimage_dir.
     if (tmp_file != null) {
         try Dir.renameAbsolute(source_path, final_path, io);
         allocator.free(tmp_file.?);
         tmp_file = null;
     } else {
-        const bytes = try Dir.cwd().readFileAlloc(io, source_path, allocator, .limited(1024 * 1024 * 1024));
-        defer allocator.free(bytes);
-        var f = try Dir.createFileAbsolute(io, final_path, .{});
-        defer f.close(io);
-        try f.writeStreamingAll(io, bytes);
+        const stage_path = try uniqueTmpPath(allocator, cfg.appimage_dir, id);
+        defer {
+            Dir.deleteFileAbsolute(io, stage_path) catch {};
+            allocator.free(stage_path);
+        }
+        try copyFileStreaming(io, source_path, stage_path);
+        try Dir.renameAbsolute(stage_path, final_path, io);
     }
     // Set executable bit (0755)
     var installed_file = try Dir.openFileAbsolute(io, final_path, .{});
@@ -591,4 +653,43 @@ pub fn doctor(allocator: Allocator, io: Io, environ_map: *const std.process.Envi
         if (!file_ok or !link_ok) broken += 1;
     }
     try stdout.print("managed apps : {d} ({d} broken)\n", .{ reg.entries.items.len, broken });
+}
+
+test "assetArchScore prefers host arch and rejects mismatched arches" {
+    const testing = std.testing;
+    if (builtin.cpu.arch == .x86_64) {
+        try testing.expectEqual(@as(i8, 2), assetArchScore("Foo-1.0-x86_64.AppImage"));
+        try testing.expectEqual(@as(i8, 2), assetArchScore("Foo-1.0-amd64.AppImage"));
+        try testing.expectEqual(@as(i8, 1), assetArchScore("Foo-1.0.AppImage"));
+        try testing.expectEqual(@as(i8, -1), assetArchScore("Foo-1.0-aarch64.AppImage"));
+        try testing.expectEqual(@as(i8, -1), assetArchScore("Foo-1.0-arm64.AppImage"));
+    } else if (builtin.cpu.arch == .aarch64) {
+        try testing.expectEqual(@as(i8, 2), assetArchScore("Foo-1.0-aarch64.AppImage"));
+        try testing.expectEqual(@as(i8, -1), assetArchScore("Foo-1.0-x86_64.AppImage"));
+    }
+}
+
+test "copyFileStreaming copies multi-chunk file accurately" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [Dir.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+    const src = try Dir.path.join(testing.allocator, &.{ dir, "src.bin" });
+    defer testing.allocator.free(src);
+    const dst = try Dir.path.join(testing.allocator, &.{ dir, "dst.bin" });
+    defer testing.allocator.free(dst);
+
+    const payload = try testing.allocator.alloc(u8, 140 * 1024);
+    defer testing.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @intCast(i % 251);
+    {
+        var f = try Dir.createFileAbsolute(testing.io, src, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, payload);
+    }
+    try copyFileStreaming(testing.io, src, dst);
+    const got = try Dir.cwd().readFileAlloc(testing.io, dst, testing.allocator, .limited(200 * 1024));
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, payload, got);
 }

@@ -143,6 +143,25 @@ pub fn writeOverlay(
     };
 }
 
+pub const tmpfs_build_root = "/tmp/zap-build";
+
+/// Count leftover package directories under /tmp/zap-build (0 if absent).
+pub fn countTmpfsEntries(io: Io) usize {
+    var dir = Dir.openDirAbsolute(io, tmpfs_build_root, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (it.next(io) catch null) |entry| {
+        if (entry.name.len > 0) count += 1;
+    }
+    return count;
+}
+
+/// Remove the temporary /tmp/zap-build workspace tree.
+pub fn cleanTmpfsBuildDir(io: Io) void {
+    Dir.cwd().deleteTree(io, tmpfs_build_root) catch {};
+}
+
 test "shouldUseTmpfs enforces RAM, /tmp free space, and blacklist guards" {
     const testing = std.testing;
     var cfg: Config = .{

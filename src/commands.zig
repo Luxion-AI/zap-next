@@ -108,21 +108,6 @@ fn timerActive(allocator: Allocator, io: Io, environ_map: *const std.process.Env
     return copy;
 }
 
-fn countOrphans(allocator: Allocator, io: Io, environ_map: *const std.process.Environ.Map) usize {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ "pacman", "-Qdtq" },
-        .environ_map = environ_map,
-        .stdout_limit = .limited(512 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    }) catch return 0;
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    var n: usize = 0;
-    var it = mem.tokenizeAny(u8, res.stdout, " \t\r\n");
-    while (it.next()) |_| n += 1;
-    return n;
-}
-
 pub fn runStats(
     allocator: Allocator,
     io: Io,
@@ -132,6 +117,7 @@ pub fn runStats(
     pal: ui.Palette,
     stdout: *Io.Writer,
 ) !void {
+    _ = environ_map;
     var alpm = try Alpm.init(allocator, .{ .repos = cfg.repos.items });
     defer alpm.deinit();
     var lstats = try alpm.collectStats(allocator, 10);
@@ -146,7 +132,7 @@ pub fn runStats(
     defer allocator.free(zap_dir);
     const cache_bytes = dirSizeBytes(allocator, io, cfg.cache_dir);
     const build_bytes = dirSizeBytes(allocator, io, zap_dir);
-    const orphans = countOrphans(allocator, io, environ_map);
+    const orphans = lstats.orphans;
 
     var aur_count: u32 = 0;
     var aur_age: i64 = -1;
@@ -299,8 +285,13 @@ pub fn runDoctor(
     try ui.section(stdout, pal, "Build Accelerators");
     const tf = BuildOverlay.fsFreeMiB(allocator, "/tmp") orelse 0;
     const ra = BuildOverlay.memAvailableMiB(io, allocator) orelse 0;
-    var tb: [96]u8 = undefined;
-    try ui.statusRow(stdout, pal, if (BuildOverlay.shouldUseTmpfs(cfg, "sample", tf, ra)) .ok else .warn, "tmpfs /tmp/zap-build", std.fmt.bufPrint(&tb, "/tmp free {d} MiB · RAM avail {d} MiB", .{ tf, ra }) catch "");
+    const tmpfs_leftovers = BuildOverlay.countTmpfsEntries(io);
+    var tb: [128]u8 = undefined;
+    const tb_msg = if (tmpfs_leftovers > 0)
+        std.fmt.bufPrint(&tb, "/tmp free {d} MiB · RAM avail {d} MiB · {d} leftover dir(s) (run zap -Sc)", .{ tf, ra, tmpfs_leftovers }) catch ""
+    else
+        std.fmt.bufPrint(&tb, "/tmp free {d} MiB · RAM avail {d} MiB · clean", .{ tf, ra }) catch "";
+    try ui.statusRow(stdout, pal, if (BuildOverlay.shouldUseTmpfs(cfg, "sample", tf, ra)) (if (tmpfs_leftovers > 0) .warn else .ok) else .warn, "tmpfs /tmp/zap-build", tb_msg);
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "ccache")) .ok else .opt, "ccache", if (cfg.use_ccache) "enabled" else "installed (opt-in via --ccache)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "sccache")) .ok else .opt, "sccache", if (cfg.use_sccache) "enabled" else "installed (opt-in via --sccache)");
     try ui.statusRow(stdout, pal, if (hasInPath(allocator, io, environ_map, "mold")) .ok else .opt, "mold", if (cfg.use_mold) "enabled" else "installed (opt-in via --mold)");
