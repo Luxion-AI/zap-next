@@ -100,39 +100,47 @@ pub fn inspectBytes(allocator: Allocator, bytes: []const u8, total_file_size: u6
     if (e_phoff > 0 and e_phentsize >= 56 and e_phnum > 0) {
         var i: usize = 0;
         while (i < e_phnum) : (i += 1) {
-            const off = e_phoff + @as(u64, i) * e_phentsize;
-            if (off + 40 > bytes.len) break;
+            const stride = std.math.mul(u64, @as(u64, i), e_phentsize) catch break;
+            const off = std.math.add(u64, e_phoff, stride) catch break;
+            const off_end = std.math.add(u64, off, 40) catch break;
+            if (off_end > bytes.len) break;
             const p_offset = readU64Le(bytes, @intCast(off + 8));
             const p_filesz = readU64Le(bytes, @intCast(off + 32));
             if (p_offset +| p_filesz > end_off) end_off = p_offset +| p_filesz;
         }
     }
     if (e_shoff > 0 and e_shentsize >= 64 and e_shnum > 0) {
-        const sh_end = e_shoff +| @as(u64, e_shentsize) * @as(u64, e_shnum);
+        const sh_end = e_shoff +| (@as(u64, e_shentsize) *| @as(u64, e_shnum));
         if (sh_end > end_off) end_off = sh_end;
     }
     if (end_off > total_file_size) end_off = 0;
 
     var upd_info: ?[]const u8 = null;
     if (e_shoff > 0 and e_shentsize >= 64 and e_shstrndx < e_shnum) {
-        const shstr_hdr_off = e_shoff + @as(u64, e_shstrndx) * e_shentsize;
-        if (shstr_hdr_off + 40 <= bytes.len) {
+        const shstr_stride = std.math.mul(u64, @as(u64, e_shstrndx), e_shentsize) catch 0;
+        const shstr_hdr_off = std.math.add(u64, e_shoff, shstr_stride) catch bytes.len;
+        const shstr_hdr_end = std.math.add(u64, shstr_hdr_off, 40) catch bytes.len + 1;
+        if (shstr_hdr_end <= bytes.len) {
             const str_off = readU64Le(bytes, @intCast(shstr_hdr_off + 24));
             const str_sz = readU64Le(bytes, @intCast(shstr_hdr_off + 32));
-            if (str_off +| str_sz <= bytes.len) {
-                const shstrtab = bytes[@intCast(str_off)..@intCast(str_off + str_sz)];
+            const str_end = std.math.add(u64, str_off, str_sz) catch bytes.len + 1;
+            if (str_end <= bytes.len) {
+                const shstrtab = bytes[@intCast(str_off)..@intCast(str_end)];
                 var i: usize = 0;
                 while (i < e_shnum) : (i += 1) {
-                    const off = e_shoff + @as(u64, i) * e_shentsize;
-                    if (off + 40 > bytes.len) break;
+                    const stride = std.math.mul(u64, @as(u64, i), e_shentsize) catch break;
+                    const off = std.math.add(u64, e_shoff, stride) catch break;
+                    const off_end = std.math.add(u64, off, 40) catch break;
+                    if (off_end > bytes.len) break;
                     const name_idx = readU32Le(bytes, @intCast(off));
                     if (name_idx >= shstrtab.len) continue;
                     const sec_name = mem.sliceTo(shstrtab[name_idx..], 0);
                     if (mem.eql(u8, sec_name, ".upd_info")) {
                         const s_off = readU64Le(bytes, @intCast(off + 24));
                         const s_sz = readU64Le(bytes, @intCast(off + 32));
-                        if (s_off +| s_sz <= bytes.len and s_sz > 0 and s_sz <= 4096) {
-                            const raw_sec = mem.sliceTo(bytes[@intCast(s_off)..@intCast(s_off + s_sz)], 0);
+                        const s_end = std.math.add(u64, s_off, s_sz) catch bytes.len + 1;
+                        if (s_end <= bytes.len and s_sz > 0 and s_sz <= 4096) {
+                            const raw_sec = mem.sliceTo(bytes[@intCast(s_off)..@intCast(s_end)], 0);
                             const trimmed = mem.trim(u8, raw_sec, " \t\r\n");
                             if (trimmed.len > 0) {
                                 upd_info = try allocator.dupe(u8, trimmed);
@@ -214,4 +222,28 @@ test "inspectBytes parses synthetic Type 2 AppImage ELF64 and .upd_info" {
     try testing.expectEqualStrings("owner", parsed.gh_releases_zsync.owner);
     try testing.expectEqualStrings("repo", parsed.gh_releases_zsync.repo);
     try testing.expectEqualStrings("latest", parsed.gh_releases_zsync.tag);
+}
+
+test "inspectBytes survives malformed overflowing ELF64 header offsets" {
+    const testing = std.testing;
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2; // ELF64
+    buf[5] = 1; // little endian
+    buf[8] = 'A';
+    buf[9] = 'I';
+    buf[10] = 2;
+    mem.writeInt(u64, buf[32..40], std.math.maxInt(u64) - 8, .little); // e_phoff overflow trap
+    mem.writeInt(u64, buf[40..48], std.math.maxInt(u64) - 4, .little); // e_shoff overflow trap
+    mem.writeInt(u16, buf[54..56], 56, .little);
+    mem.writeInt(u16, buf[56..58], 10, .little);
+    mem.writeInt(u16, buf[58..60], 64, .little);
+    mem.writeInt(u16, buf[60..62], 10, .little);
+    mem.writeInt(u16, buf[62..64], 1, .little);
+
+    var info = try inspectBytes(testing.allocator, &buf, buf.len);
+    defer info.deinit(testing.allocator);
+    try testing.expect(info.is_type2_appimage);
+    try testing.expectEqual(@as(u64, 0), info.squashfs_offset);
+    try testing.expect(info.upd_info_raw == null);
 }

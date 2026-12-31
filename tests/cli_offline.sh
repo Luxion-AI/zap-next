@@ -53,6 +53,24 @@ echo "$OUT" | grep -q "FAKE_PACMAN:-Rns demo-pkg"
 OUT2="$("$ZAP" -S extra/ripgrep)"
 echo "$OUT2" | grep -q "FAKE_PACMAN:-S extra/ripgrep"
 
+# 4b. Safety: -R --print never invokes sudo; -Sy <pkg> prints partial-upgrade warning
+OUT_H="$("$ZAP" -R --print demo-pkg)"
+if echo "$OUT_H" | grep -q "FAKE_SUDO"; then
+    echo "FAIL: -R --print must never invoke sudo" >&2
+    exit 1
+fi
+if "$ZAP" -Sy demo-pkg < /dev/null 2>&1 | grep -q "FAKE_SUDO"; then
+    echo "FAIL: non-interactive -Sy <pkg> must abort safely" >&2
+    exit 1
+fi
+("$ZAP" -Sy demo-pkg < /dev/null 2>&1 || true) | grep -q "Partial upgrade detected"
+# Verify -Yc --dry-run runs safely without invoking sudo/pacman -Rns
+OUT_YC="$("$ZAP" -Yc --dry-run 2>&1)"
+if echo "$OUT_YC" | grep -q "FAKE_SUDO"; then
+    echo "FAIL: -Yc --dry-run must never invoke sudo" >&2
+    exit 1
+fi
+
 # 5. yay -Yc / --clean orphan cleanup with 0 orphans
 "$ZAP" -Yc 2>&1 | grep -q "No orphaned packages to remove"
 

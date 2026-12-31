@@ -330,6 +330,29 @@ pub fn main(init: std.process.Init) !u8 {
             };
         },
         .pacman_passthrough => {
+            if (isPartialUpgrade(args.raw_args.items)) {
+                try stderr.print("{s}WARNING:{s} Partial upgrade detected (`-Sy <pkg>`)! On Arch Linux this can break shared libraries.\n", .{ pal.red, pal.reset });
+                try stderr.print("         Recommended: {s}zap -Syu <pkg>{s}\n", .{ pal.mint, pal.reset });
+                try stderr.flush();
+                if (!args.noconfirm) {
+                    if (c.isatty(std.posix.STDIN_FILENO) != 0) {
+                        try stderr.writeAll("         Continue anyway? [y/N]: ");
+                        try stderr.flush();
+                        var ans_buf: [32]u8 = undefined;
+                        var ans_reader = Io.File.stdin().reader(io, &ans_buf);
+                        const ans = mem.trim(u8, (ans_reader.interface.takeDelimiter('\n') catch null) orelse "", " \t\r\n");
+                        if (!std.ascii.eqlIgnoreCase(ans, "y") and !std.ascii.eqlIgnoreCase(ans, "yes")) {
+                            try stderr.writeAll("Aborted safely.\n");
+                            try stderr.flush();
+                            return 1;
+                        }
+                    } else {
+                        try stderr.writeAll("         Refusing non-interactive partial upgrade (pass --noconfirm to override).\n");
+                        try stderr.flush();
+                        return 1;
+                    }
+                }
+            }
             const sudo_prog = blk: {
                 if (Config.init(allocator, io, init.environ_map)) |cfg_val| {
                     var cfg = cfg_val;
@@ -1416,21 +1439,27 @@ fn runCleanCache(
         0;
 
     if (args.clean_all) {
-        for ([_][]const u8{ "aur.idx", "aur.idx.stamp", "alpm.idx", "makepkg.zap.conf", "arch-news.xml" }) |fname| {
+        for ([_][]const u8{ "aur.idx", "aur.idx.stamp", "alpm.idx", "makepkg.zap.conf", "arch-news.xml", "security-all.json" }) |fname| {
             const p = try Dir.path.join(allocator, &.{ cfg.cache_dir, fname });
             defer allocator.free(p);
             Dir.deleteFileAbsolute(io, p) catch {};
         }
         cleanStaleDownloadTmps(allocator, io, cfg.cache_dir);
-        BuildOverlay.cleanTmpfsBuildDir(io);
-        try stderr.print(":: Cleaned zap caches in {s}\n", .{cfg.cache_dir});
+        if (BuildOverlay.cleanTmpfsBuildDirSafe(io, 120)) {
+            try stderr.print(":: Cleaned zap caches in {s}\n", .{cfg.cache_dir});
+        } else {
+            try stderr.print(":: Cleaned zap caches in {s} (skipped active /tmp/zap-build)\n", .{cfg.cache_dir});
+        }
     } else {
         const p = try Dir.path.join(allocator, &.{ cfg.cache_dir, "alpm.idx" });
         defer allocator.free(p);
         Dir.deleteFileAbsolute(io, p) catch {};
         cleanStaleDownloadTmps(allocator, io, cfg.cache_dir);
-        BuildOverlay.cleanTmpfsBuildDir(io);
-        try stderr.writeAll(":: Cleaned temporary zap build cache\n");
+        if (BuildOverlay.cleanTmpfsBuildDirSafe(io, 120)) {
+            try stderr.writeAll(":: Cleaned temporary zap build cache\n");
+        } else {
+            try stderr.writeAll(":: Cleaned temporary index cache (skipped active /tmp/zap-build)\n");
+        }
     }
     return rc;
 }
@@ -1471,6 +1500,22 @@ fn runCleanOrphans(
 
     if (orphans.items.len == 0) {
         try stderr.writeAll(":: No orphaned packages to remove.\n");
+        return 0;
+    }
+
+    var core_hits: usize = 0;
+    try stderr.print(":: Found {d} orphaned package(s):\n", .{orphans.items.len});
+    for (orphans.items) |pkg| {
+        const is_core = ui.isCriticalPkg(pkg);
+        if (is_core) core_hits += 1;
+        try stderr.print("   • {s}{s}\n", .{ pkg, if (is_core) " [CORE]" else "" });
+    }
+    if (core_hits > 0) {
+        try stderr.print("WARNING: {d} [CORE] package(s) appeared in orphan list — double-check before removing!\n", .{core_hits});
+    }
+    try stderr.flush();
+    if (args.dry_run) {
+        try stderr.writeAll(":: Dry-run: no packages removed.\n");
         return 0;
     }
 
@@ -1541,10 +1586,19 @@ fn runGetPkgbuild(
 
             const dest = try std.fmt.allocPrint(allocator, "{s}", .{base});
             defer allocator.free(dest);
+            const existing_pb = try Dir.path.join(allocator, &.{ dest, "PKGBUILD" });
+            defer allocator.free(existing_pb);
+            if (!args.noconfirm) {
+                if (Dir.cwd().access(io, existing_pb, .{})) |_| {
+                    try stderr.print("error: '{s}' already exists; move/remove it or pass --noconfirm to overwrite.\n", .{existing_pb});
+                    return error.AlreadyExists;
+                } else |_| {}
+            }
             try Dir.cwd().createDirPath(io, dest);
             var dir = try Dir.cwd().openDir(io, dest, .{});
             defer dir.close(io);
             try dir.writeFile(io, .{ .sub_path = ".snap.tar.gz", .data = resp.body });
+            defer dir.deleteFile(io, ".snap.tar.gz") catch {};
             try Snapshot.extractTarGz(io, dir, ".snap.tar.gz");
             try stderr.print("Downloaded snapshot -> ./{s}/\n", .{base});
         }
@@ -1754,6 +1808,17 @@ fn runPacmanUpgrade(
     try cmd.append(allocator, if (double_y) "-Syyu" else "-Syu");
     if (args.noconfirm) try cmd.append(allocator, "--noconfirm");
     if (args.needed) try cmd.append(allocator, "--needed");
+    var i: usize = 0;
+    while (i < args.raw_args.items.len) : (i += 1) {
+        const a = args.raw_args.items[i];
+        if (mem.startsWith(u8, a, "--ignore=") or mem.startsWith(u8, a, "--ignoregroup=")) {
+            try cmd.append(allocator, a);
+        } else if ((mem.eql(u8, a, "--ignore") or mem.eql(u8, a, "--ignoregroup")) and i + 1 < args.raw_args.items.len) {
+            try cmd.append(allocator, a);
+            i += 1;
+            try cmd.append(allocator, args.raw_args.items[i]);
+        }
+    }
     return try runPacman(allocator, io, environ_map, cfg.sudoProgram(), cmd.items, true);
 }
 
@@ -1819,8 +1884,25 @@ fn restoreForegroundGroup(stdin_fd: std.posix.fd_t, original_fg: ?std.posix.pid_
     std.posix.sigaction(std.posix.SIG.TTOU, &old_act, null);
 }
 
+fn isPartialUpgrade(args: []const []const u8) bool {
+    if (args.len < 2) return false;
+    const first = args[0];
+    const is_sy = mem.eql(u8, first, "-Sy") or mem.eql(u8, first, "-Syy");
+    if (!is_sy) return false;
+    for (args[1..]) |a| {
+        if (a.len > 0 and a[0] != '-') return true;
+    }
+    return false;
+}
+
 fn pacmanNeedsRoot(args: []const []const u8) bool {
     if (args.len == 0) return false;
+    for (args) |a| {
+        if (mem.eql(u8, a, "-h") or mem.eql(u8, a, "--help") or
+            mem.eql(u8, a, "-V") or mem.eql(u8, a, "--version") or
+            mem.eql(u8, a, "-p") or mem.eql(u8, a, "--print") or
+            mem.startsWith(u8, a, "--print-format")) return false;
+    }
     const first = args[0];
     if (mem.eql(u8, first, "-Ss") or mem.eql(u8, first, "-Si") or
         mem.eql(u8, first, "-Sg") or mem.eql(u8, first, "-Sl") or
@@ -1911,4 +1993,21 @@ test "CLI reports operational failures with a nonzero exit status" {
     defer testing.allocator.free(help.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, help.term);
     try testing.expect(mem.indexOf(u8, help.stdout, "zap — All-in-One") != null);
+}
+
+test "safety guards: pacmanNeedsRoot and isPartialUpgrade" {
+    const testing = std.testing;
+    try testing.expect(!pacmanNeedsRoot(&.{ "-S", "--help" }));
+    try testing.expect(!pacmanNeedsRoot(&.{ "-S", "--print", "ripgrep" }));
+    try testing.expect(!pacmanNeedsRoot(&.{ "-S", "-p", "ripgrep" }));
+    try testing.expect(!pacmanNeedsRoot(&.{ "-Ss", "zig" }));
+    try testing.expect(!pacmanNeedsRoot(&.{ "-Qi", "pacman" }));
+    try testing.expect(pacmanNeedsRoot(&.{ "-S", "ripgrep" }));
+    try testing.expect(pacmanNeedsRoot(&.{"-Syu"}));
+
+    try testing.expect(isPartialUpgrade(&.{ "-Sy", "ripgrep" }));
+    try testing.expect(isPartialUpgrade(&.{ "-Syy", "foo" }));
+    try testing.expect(!isPartialUpgrade(&.{"-Sy"}));
+    try testing.expect(!isPartialUpgrade(&.{ "-Syu", "ripgrep" }));
+    try testing.expect(!isPartialUpgrade(&.{ "-Sy", "--noconfirm" }));
 }

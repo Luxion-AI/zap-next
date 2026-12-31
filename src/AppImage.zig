@@ -457,7 +457,37 @@ pub fn install(
         try stderr.flush();
     }
 
-    // Preserve previous version as <id>.AppImage.bak for instant `zap app rollback <id>`.
+    // Stage inside appimage_dir (handles cross-device EXDEV and avoids clobbering final_path on error).
+    const stage_path = try uniqueTmpPath(allocator, cfg.appimage_dir, id);
+    defer {
+        Dir.deleteFileAbsolute(io, stage_path) catch {};
+        allocator.free(stage_path);
+    }
+    if (tmp_file != null) {
+        Dir.renameAbsolute(source_path, stage_path, io) catch {
+            try copyFileStreaming(io, source_path, stage_path);
+            Dir.deleteFileAbsolute(io, source_path) catch {};
+        };
+        allocator.free(tmp_file.?);
+        tmp_file = null;
+    } else {
+        try copyFileStreaming(io, source_path, stage_path);
+    }
+
+    // Set executable bit (0755) & inspect/hash BEFORE touching the currently installed binary.
+    var staged_file = try Dir.openFileAbsolute(io, stage_path, .{});
+    const stat = try staged_file.stat(io);
+    try staged_file.setPermissions(io, .fromMode(0o755));
+    staged_file.close(io);
+
+    // Pure-Zig ELF64 inspection (zero execution!).
+    var elf = try Elf.inspectFile(allocator, io, stage_path);
+    defer elf.deinit(allocator);
+
+    const sha = try sha256FileHex(allocator, io, stage_path);
+    defer allocator.free(sha);
+
+    // Preserve previous version as <id>.AppImage.bak only AFTER the new binary is staged & validated.
     var prev_reg = try Registry.load(allocator, io, cfg.data_dir);
     defer prev_reg.deinit();
     var saved_prev_ver: []const u8 = "";
@@ -470,14 +500,17 @@ pub fn install(
         if (saved_bak_path.len > 0) allocator.free(saved_bak_path);
     }
 
+    var rotated_old = false;
     if (prev_reg.find(id)) |old_entry| {
         const old_exists = if (Dir.accessAbsolute(io, final_path, .{})) |_| true else |_| false;
         if (old_exists) {
-            Dir.renameAbsolute(final_path, bak_path, io) catch {};
-            saved_prev_ver = try allocator.dupe(u8, old_entry.version);
-            saved_prev_sha = if (old_entry.sha256.len > 0) try allocator.dupe(u8, old_entry.sha256) else "";
-            saved_prev_size = old_entry.size_bytes;
-            saved_bak_path = try allocator.dupe(u8, bak_path);
+            if (Dir.renameAbsolute(final_path, bak_path, io)) |_| {
+                rotated_old = true;
+                saved_prev_ver = try allocator.dupe(u8, old_entry.version);
+                saved_prev_sha = if (old_entry.sha256.len > 0) try allocator.dupe(u8, old_entry.sha256) else "";
+                saved_prev_size = old_entry.size_bytes;
+                saved_bak_path = try allocator.dupe(u8, bak_path);
+            } else |_| {}
         } else if (old_entry.backup_path.len > 0) {
             saved_prev_ver = if (old_entry.prev_version.len > 0) try allocator.dupe(u8, old_entry.prev_version) else "";
             saved_prev_sha = if (old_entry.prev_sha256.len > 0) try allocator.dupe(u8, old_entry.prev_sha256) else "";
@@ -486,32 +519,10 @@ pub fn install(
         }
     }
 
-    // Move downloaded temp file or stream-copy local file atomically into appimage_dir.
-    if (tmp_file != null) {
-        try Dir.renameAbsolute(source_path, final_path, io);
-        allocator.free(tmp_file.?);
-        tmp_file = null;
-    } else {
-        const stage_path = try uniqueTmpPath(allocator, cfg.appimage_dir, id);
-        defer {
-            Dir.deleteFileAbsolute(io, stage_path) catch {};
-            allocator.free(stage_path);
-        }
-        try copyFileStreaming(io, source_path, stage_path);
-        try Dir.renameAbsolute(stage_path, final_path, io);
-    }
-    // Set executable bit (0755)
-    var installed_file = try Dir.openFileAbsolute(io, final_path, .{});
-    const stat = try installed_file.stat(io);
-    try installed_file.setPermissions(io, .fromMode(0o755));
-    installed_file.close(io);
-
-    // Pure-Zig ELF64 inspection (zero execution!).
-    var elf = try Elf.inspectFile(allocator, io, final_path);
-    defer elf.deinit(allocator);
-
-    const sha = try sha256FileHex(allocator, io, final_path);
-    defer allocator.free(sha);
+    Dir.renameAbsolute(stage_path, final_path, io) catch |err| {
+        if (rotated_old) Dir.renameAbsolute(bak_path, final_path, io) catch {};
+        return err;
+    };
 
     var integ = try Desktop.integrate(
         allocator,

@@ -157,7 +157,30 @@ pub fn countTmpfsEntries(io: Io) usize {
     return count;
 }
 
-/// Remove the temporary /tmp/zap-build workspace tree.
+/// Remove the temporary /tmp/zap-build workspace tree only if no subdirectory was touched within `min_age_secs`.
+/// Prevents `zap -Sc` from wiping an active concurrent AUR compile in another terminal.
+pub fn cleanTmpfsBuildDirSafe(io: Io, min_age_secs: i64) bool {
+    var dir = Dir.openDirAbsolute(io, tmpfs_build_root, .{ .iterate = true }) catch return true;
+    var active = false;
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+    const now_sec: i64 = @intCast(ts.sec);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        const mtime_sec: i64 = @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_s));
+        if (now_sec - mtime_sec < min_age_secs) {
+            active = true;
+            break;
+        }
+    }
+    dir.close(io);
+    if (active) return false;
+    Dir.cwd().deleteTree(io, tmpfs_build_root) catch {};
+    return true;
+}
+
+/// Remove the temporary /tmp/zap-build workspace tree unconditionally.
 pub fn cleanTmpfsBuildDir(io: Io) void {
     Dir.cwd().deleteTree(io, tmpfs_build_root) catch {};
 }

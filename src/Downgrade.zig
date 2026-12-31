@@ -288,6 +288,12 @@ pub fn runDowngrade(
         return 0;
     };
     const chosen = cands[idx];
+    if (ui.isCriticalPkg(pkg_name)) {
+        try stderr.print("{s}WARNING:{s} `{s}` is a [CORE] system package! Downgrading it can break boot or libraries.\n", .{
+            pal.red, pal.reset, pkg_name,
+        });
+        try stderr.flush();
+    }
     try stderr.print("{s}::{s} Installing {s} via pacman -U...\n", .{ pal.blue, pal.reset, chosen.path });
     try stderr.flush();
 

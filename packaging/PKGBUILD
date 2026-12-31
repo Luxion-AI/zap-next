@@ -1,6 +1,6 @@
 # Maintainer: Luxion-AI <acpluxion@gmail.com>
 pkgname=zap-next
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc="Ultra-fast all-in-one Arch Linux package manager (pacman + AUR + AppImage) written in Zig"
 arch=('x86_64' 'aarch64')
