@@ -16,6 +16,7 @@ const AurIndex = @import("AurIndex.zig");
 const BuildOverlay = @import("BuildOverlay.zig");
 const AppImage = @import("AppImage.zig");
 const Audit = @import("Audit.zig");
+const Skill = @import("Skill.zig");
 const SudoLoop = @import("SudoLoop.zig");
 const ui = @import("ui.zig");
 
@@ -49,6 +50,13 @@ pub fn printHelp(w: *Io.Writer, pal: ui.Palette, version: []const u8) !void {
     try w.print("  {s}zap app list / info <id>{s}        Aligned table (--json, -q) or details\n", .{ pal.magenta, pal.reset });
     try w.print("  {s}zap app run <id> [args...]{s}      Launch managed AppImage directly\n", .{ pal.magenta, pal.reset });
     try w.print("  {s}zap app update / rollback / rm{s}  Update, undo last update, or uninstall\n", .{ pal.magenta, pal.reset });
+
+    try ui.section(w, pal, "AI Agent Skill Manager (SkillSpector-Verified Mirror)");
+    try w.print("  {s}zap skill sync / search [q]{s}     Refresh or query verified skills mirror\n", .{ pal.cyan, pal.reset });
+    try w.print("  {s}zap skill install <id|dir>{s}       SHA-256 verify, scan, review & symlink\n", .{ pal.cyan, pal.reset });
+    try w.print("  {s}zap skill scan <id|dir>{s}          Static scan (+ SkillSpector if installed)\n", .{ pal.cyan, pal.reset });
+    try w.print("  {s}zap skill list / info / doctor{s}   Inspect store, targets & symlinks\n", .{ pal.cyan, pal.reset });
+    try w.print("  {s}zap skill update / rollback / rm{s} Update, undo last update, or remove\n", .{ pal.cyan, pal.reset });
 
     try ui.section(w, pal, "System & Diagnostics");
     try w.print("  {s}zap stats (-Ps){s}                 Package dashboard & Top 10 largest pkgs\n", .{ pal.cyan, pal.reset });
@@ -332,6 +340,9 @@ pub fn runDoctor(
     }
     var mb: [64]u8 = undefined;
     try ui.statusRow(stdout, pal, if (broken == 0) .ok else .warn, "Managed AppImages", std.fmt.bufPrint(&mb, "{d} installed · {d} broken", .{ reg.entries.items.len, broken }) catch "");
+    const sk = Skill.cachedHealth(allocator, io, cfg);
+    var skb: [64]u8 = undefined;
+    try ui.statusRow(stdout, pal, if (sk.broken == 0) .ok else .warn, "Managed Skills", std.fmt.bufPrint(&skb, "{d} installed · {d} broken", .{ sk.count, sk.broken }) catch "");
     try stdout.writeByte('\n');
 }
 

@@ -122,11 +122,40 @@ test ! -e "$XDG_DATA_HOME/zap/appimages/demoapp.AppImage.bak"
 # 8b. Downgrade JSON mode handles missing package cleanly
 "$ZAP" downgrade nonexistent-zap-test-pkg --json | grep -q '^\[\]$'
 
-# 8c. Help advertises v0.4.0 news, downgrade, audit, and rollback commands
+# 8c. Help advertises v0.5.0 news, downgrade, audit, rollback, and skill commands
 "$ZAP" --help | grep -q "zap audit"
 "$ZAP" --help | grep -q "zap news"
 "$ZAP" --help | grep -q "zap downgrade"
 "$ZAP" --help | grep -q "rollback"
+"$ZAP" --help | grep -q "zap skill"
+
+# 8d. End-to-end local agent skill lifecycle (install -> list -> info -> scan -> rollback -> remove)
+mkdir -p "$TMP/demo-skill" "$TMP/home/.agents/skills"
+cat > "$TMP/demo-skill/SKILL.md" <<'SKILL'
+---
+name: demo-skill
+description: Safe test skill
+version: 1.0.0
+---
+# Demo Skill
+Run `zap doctor`.
+SKILL
+"$ZAP" skill install "$TMP/demo-skill" --target=agents --skip-review 2>/dev/null
+"$ZAP" skill list | grep -q "demo-skill"
+"$ZAP" skill list --json | grep -q '"id": "demo-skill"'
+"$ZAP" skill info demo-skill | grep -q "demo-skill"
+"$ZAP" skill scan demo-skill | grep -q "0 risky patterns"
+test -L "$TMP/home/.agents/skills/demo-skill"
+"$ZAP" skill install "$TMP/demo-skill" --target=agents --skip-review 2>/dev/null
+"$ZAP" skill rollback demo-skill 2>&1 | grep -q "Rolled back skill demo-skill"
+"$ZAP" skill remove demo-skill 2>/dev/null
+test ! -e "$TMP/home/.agents/skills/demo-skill"
+"$ZAP" skill list | grep -q "No zap-managed agent skills installed."
+# Reject non-HTTPS or unsafe traversal skill id
+if "$ZAP" skill install "../evil-skill" --skip-review 2>/dev/null; then
+    echo "FAIL: expected invalid skill id rejection" >&2
+    exit 1
+fi
 
 # 9. Path traversal rejection on -G
 if "$ZAP" -G "../etc/passwd" 2>/dev/null; then

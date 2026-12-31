@@ -21,6 +21,8 @@ appimage_upgrade: bool = true, // Include managed AppImages in `zap` / `zap -Syu
 cache_ttl_secs: i64 = 3600, // Stale-while-revalidate background refresh interval (1h)
 max_concurrent_fetches: usize = 6,
 sudo_bin: ?[]const u8 = null,
+skill_index_url: ?[]const u8 = null,
+skill_targets: ?[]const u8 = null,
 blacklist_disk_build: std.ArrayList([]const u8) = .empty,
 
 // Parsed from /etc/pacman.conf (falls back to Arch defaults if unavailable).
@@ -104,6 +106,8 @@ pub fn init(allocator: Allocator, io: Io, environ_map: *const std.process.Enviro
 
 pub fn deinit(self: *Config, allocator: Allocator) void {
     if (self.sudo_bin) |s| allocator.free(s);
+    if (self.skill_index_url) |s| allocator.free(s);
+    if (self.skill_targets) |s| allocator.free(s);
     for (self.blacklist_disk_build.items) |s| allocator.free(s);
     self.blacklist_disk_build.deinit(allocator);
     for (self.repos.items) |s| allocator.free(s);
@@ -300,6 +304,12 @@ pub fn parseZapConf(self: *Config, allocator: Allocator, text: []const u8) !void
         } else if (mem.eql(u8, key, "SudoBin") and val.len > 0) {
             if (self.sudo_bin) |old| allocator.free(old);
             self.sudo_bin = try allocator.dupe(u8, val);
+        } else if (mem.eql(u8, key, "SkillIndexUrl") and val.len > 0) {
+            if (self.skill_index_url) |old| allocator.free(old);
+            self.skill_index_url = try allocator.dupe(u8, val);
+        } else if (mem.eql(u8, key, "SkillTargets") and val.len > 0) {
+            if (self.skill_targets) |old| allocator.free(old);
+            self.skill_targets = try allocator.dupe(u8, val);
         } else if (mem.eql(u8, key, "DiskBuildPackages")) {
             try appendWords(allocator, &self.blacklist_disk_build, val);
         }

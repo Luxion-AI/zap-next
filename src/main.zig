@@ -16,6 +16,7 @@ const AppImage = @import("AppImage.zig");
 const News = @import("News.zig");
 const Downgrade = @import("Downgrade.zig");
 const Audit = @import("Audit.zig");
+const Skill = @import("Skill.zig");
 const SudoLoop = @import("SudoLoop.zig");
 const Pacman = @import("Pacman.zig");
 const Snapshot = @import("Pacman/Snapshot.zig");
@@ -372,6 +373,18 @@ pub fn main(init: std.process.Init) !u8 {
             runApp(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr) catch |err| {
                 try stderr.print("zap app error: {t}\n", .{err});
                 exit_code = 1;
+            };
+        },
+        .skill => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            exit_code = runSkill(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr) catch |err| blk: {
+                try stderr.print("zap skill error: {t}\n", .{err});
+                break :blk 1;
             };
         },
         .search => {
@@ -1717,6 +1730,79 @@ fn runAurInstallOrUpdate(
     defer sudo_loop.stop();
 
     try pacman.installOrUpdate(pkg_list);
+}
+
+fn runSkill(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const Config,
+    args: *const Args,
+    pal: ui.Palette,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    switch (args.skill_action) {
+        .help => {
+            try stdout.writeAll(
+                \\usage: zap skill <sync|search|install|list|info|scan|update|rollback|remove|doctor> [args...]
+                \\  options: --target=<agents|gemini|claude|all>  --skip-review  --noconfirm  --json  -q
+                \\
+            );
+            return 0;
+        },
+        .sync => {
+            try stderr.writeAll(":: Syncing verified skill mirror index...\n");
+            try stderr.flush();
+            const n = try Skill.syncIndex(allocator, io, cfg);
+            try stdout.print("Skills mirror synced: {d} skill(s) available.\n", .{n});
+            return 0;
+        },
+        .search => {
+            const q = try mem.join(allocator, " ", args.pkgs.items);
+            try Skill.searchIndex(allocator, io, cfg, q, args.quiet, args.json, pal, stdout);
+            return 0;
+        },
+        .install => {
+            if (args.pkgs.items.len == 0) return error.MissingSkillSource;
+            for (args.pkgs.items) |src| {
+                try Skill.install(allocator, io, environ_map, cfg, src, args.skill_target, args.skip_review, args.noconfirm, pal, stderr);
+            }
+            return 0;
+        },
+        .list => {
+            try Skill.listSkills(allocator, io, cfg, args.quiet, args.json, pal, stdout);
+            return 0;
+        },
+        .info => {
+            if (args.pkgs.items.len == 0) return error.MissingSkillId;
+            try Skill.infoSkill(allocator, io, cfg, args.pkgs.items[0], stdout);
+            return 0;
+        },
+        .scan => {
+            if (args.pkgs.items.len == 0) return error.MissingSkillTarget;
+            return try Skill.scanTarget(allocator, io, environ_map, cfg, args.pkgs.items[0], pal, stdout, stderr);
+        },
+        .update => {
+            const target: ?[]const u8 = if (args.pkgs.items.len > 0) args.pkgs.items[0] else null;
+            try Skill.updateSkills(allocator, io, environ_map, cfg, target, args.skip_review, args.noconfirm, pal, stderr);
+            return 0;
+        },
+        .rollback => {
+            if (args.pkgs.items.len == 0) return error.MissingSkillId;
+            try Skill.rollbackSkill(allocator, io, cfg, args.pkgs.items[0], pal, stderr);
+            return 0;
+        },
+        .remove => {
+            if (args.pkgs.items.len == 0) return error.MissingSkillId;
+            for (args.pkgs.items) |id| try Skill.removeSkill(allocator, io, cfg, id, pal, stderr);
+            return 0;
+        },
+        .doctor => {
+            try Skill.doctorSkill(allocator, io, environ_map, cfg, pal, stdout);
+            return 0;
+        },
+    }
 }
 
 fn runApp(

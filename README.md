@@ -159,6 +159,19 @@ zap app rollback obsidian-releases          # Atomically swap back to previous .
 zap app remove obsidian-releases            # Cleanly remove binary, backup, symlink, .desktop & icon
 ```
 
+### AI Agent Skill Manager (`Luxion-AI/zap-skills` + NVIDIA SkillSpector)
+
+```sh
+zap skill sync                              # Fetch SkillSpector-verified index.json (HTTPS + ETag)
+zap skill search zap                        # Search verified mirror catalog
+zap skill install zap-arch-ops              # Verify SHA-256, scan, review SKILL.md & symlink
+zap skill install ./my-skill --target=all   # Install local skill folder to agents/gemini/claude
+zap skill scan zap-arch-ops                 # Built-in static scan (+ SkillSpector if installed)
+zap skill list [--json | -q]                # Table of installed skills & scan status
+zap skill update / rollback <id> / remove   # Atomic update, .bak rollback, or clean uninstall
+zap skill doctor                            # Audit mirror cache, symlinks & SkillSpector
+```
+
 ---
 
 ## Configuration (`~/.config/zap/zap.conf`)
@@ -177,6 +190,8 @@ UseSccache = false         # Opt-in sccache RUSTC_WRAPPER (--sccache)
 UseMold = false            # Opt-in mold linker (--mold)
 Devel = true               # Track -git/-hg/-svn/-bzr/-darcs/-cvs/-fossil packages
 AppImageUpgrade = true     # Include managed AppImages during `zap` / `zap -Syu`
+SkillIndexUrl = https://raw.githubusercontent.com/Luxion-AI/zap-skills/main/index.json
+SkillTargets = auto        # auto | agents | gemini | claude | all (comma-separated)
 CacheTtlSeconds = 3600     # Background stale-while-revalidate interval
 SudoBin = sudo             # Privilege helper (sudo or doas)
 ```

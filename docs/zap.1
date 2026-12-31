@@ -1,4 +1,4 @@
-.TH ZAP 1 "2026-12-31" "zap 0.4.0" "User Commands"
+.TH ZAP 1 "2026-12-31" "zap 0.5.0" "User Commands"
 .SH NAME
 zap \- ultra-fast all-in-one Arch Linux package manager (pacman + AUR + AppImage)
 .SH SYNOPSIS
@@ -84,6 +84,16 @@ List, inspect, or execute managed AppImages.
 .TP
 .B zap app update [id] | rollback \fIid\fR | remove \fIid\fR
 Update managed AppImages (preserving \fB.AppImage.bak\fR), swap back to previous version, or cleanly uninstall.
+.SH AGENT SKILL COMMANDS
+.TP
+.B zap skill sync | search \fI[query]\fR
+Fetch or query the SkillSpector-verified mirror index (\fBLuxion-AI/zap-skills\fR by default, overridable via \fBSkillIndexUrl\fR).
+.TP
+.B zap skill install \fIid|dir\fR [--target=\fIagents|gemini|claude|all\fR] [--skip-review]
+Download over HTTPS, verify exact SHA-256, validate archive, run static + optional \fBskillspector\fR scans, review \fBSKILL.md\fR, store canonically in \fB~/.local/share/zap/skills/\fR, and symlink to agent directories.
+.TP
+.B zap skill scan \fIid|dir\fR | list | info \fIid\fR | update | rollback \fIid\fR | remove \fIid\fR | doctor
+Audit, inspect, update, roll back, or remove zap-managed agent skills.
 .SH OPTIONS
 .TP
 .B -a, --aur, --repo, --appimage

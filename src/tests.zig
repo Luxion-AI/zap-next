@@ -18,6 +18,7 @@ test {
     _ = @import("Pacman.zig");
     _ = @import("Pkgbuild.zig");
     _ = @import("Request.zig");
+    _ = @import("Skill.zig");
     _ = @import("SudoLoop.zig");
     _ = @import("aur.zig");
     _ = @import("color.zig");

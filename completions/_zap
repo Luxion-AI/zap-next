@@ -4,6 +4,7 @@ _zap() {
     local -a ops app_subs flags
     ops=(
         'app:Manage user-local AppImages'
+        'skill:Manage SkillSpector-verified AI agent skills'
         'browse:Interactive fzf TUI browser across repos, AUR & AppImages'
         'stats:Package dashboard & Top 10 largest packages'
         'doctor:Check repos, mmap indexes, tmpfs, FUSE & timer health'
@@ -84,6 +85,28 @@ _zap() {
     if [[ "${words[2]}" == "app" || "${words[2]}" == "appimage" ]]; then
         if (( CURRENT == 3 )); then
             _describe 'app subcommand' app_subs
+        else
+            _files
+        fi
+        return
+    fi
+
+    if [[ "${words[2]}" == "skill" || "${words[2]}" == "skills" ]]; then
+        if (( CURRENT == 3 )); then
+            local -a skill_subs
+            skill_subs=(
+                'sync:Fetch verified skills mirror index.json'
+                'search:Search verified skills mirror'
+                'install:Install skill from mirror or local folder'
+                'list:List installed agent skills'
+                'info:Inspect installed skill metadata'
+                'scan:Run static scan + optional SkillSpector'
+                'update:Update managed skills from mirror'
+                'rollback:Swap skill back to .bak version'
+                'remove:Remove skill & zap-managed symlinks'
+                'doctor:Audit skill mirror, store & SkillSpector'
+            )
+            _describe 'skill subcommand' skill_subs
         else
             _files
         fi

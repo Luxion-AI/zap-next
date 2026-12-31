@@ -10,6 +10,9 @@ const Args = @This();
 allocator: Allocator,
 action: Action = .unset,
 app_action: AppAction = .help,
+skill_action: SkillAction = .help,
+skill_target: ?[]const u8 = null,
+skip_review: bool = false,
 pkgs: std.ArrayList([]const u8) = .empty,
 raw_args: std.ArrayList([]const u8) = .empty,
 
@@ -69,6 +72,7 @@ pub const Action = enum {
     pacman_passthrough, // -R*, -Q*, -F*, -D*, -U*, -Sy, etc.
     bg_refresh_index, // internal detached background index sync
     app, // zap app <subcommand>
+    skill, // zap skill <subcommand>
     print_version,
     print_help,
     invalid_flags,
@@ -85,6 +89,20 @@ pub const AppAction = enum {
     rollback,
     remove,
     sync,
+    doctor,
+};
+
+pub const SkillAction = enum {
+    help,
+    sync,
+    search,
+    install,
+    list,
+    info,
+    scan,
+    update,
+    rollback,
+    remove,
     doctor,
 };
 
@@ -161,6 +179,59 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
                 self.json = true;
             } else if (self.app_action != .run and (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet"))) {
                 self.quiet = true;
+            } else {
+                try self.pkgs.append(self.allocator, a);
+            }
+        }
+        return;
+    }
+
+    if (mem.eql(u8, first, "skill") or mem.eql(u8, first, "skills")) {
+        self.action = .skill;
+        if (argv.len < 2) {
+            self.skill_action = .help;
+            return;
+        }
+        const sub = argv[1];
+        if (mem.eql(u8, sub, "sync")) {
+            self.skill_action = .sync;
+        } else if (mem.eql(u8, sub, "search") or mem.eql(u8, sub, "s")) {
+            self.skill_action = .search;
+        } else if (mem.eql(u8, sub, "install") or mem.eql(u8, sub, "i") or mem.eql(u8, sub, "add")) {
+            self.skill_action = .install;
+        } else if (mem.eql(u8, sub, "list") or mem.eql(u8, sub, "ls")) {
+            self.skill_action = .list;
+        } else if (mem.eql(u8, sub, "info") or mem.eql(u8, sub, "show")) {
+            self.skill_action = .info;
+        } else if (mem.eql(u8, sub, "scan") or mem.eql(u8, sub, "audit")) {
+            self.skill_action = .scan;
+        } else if (mem.eql(u8, sub, "update") or mem.eql(u8, sub, "upgrade") or mem.eql(u8, sub, "up")) {
+            self.skill_action = .update;
+        } else if (mem.eql(u8, sub, "rollback") or mem.eql(u8, sub, "undo")) {
+            self.skill_action = .rollback;
+        } else if (mem.eql(u8, sub, "remove") or mem.eql(u8, sub, "rm") or mem.eql(u8, sub, "uninstall")) {
+            self.skill_action = .remove;
+        } else if (mem.eql(u8, sub, "doctor")) {
+            self.skill_action = .doctor;
+        } else {
+            self.skill_action = .help;
+        }
+        var j: usize = 2;
+        while (j < argv.len) : (j += 1) {
+            const a = argv[j];
+            if (mem.eql(u8, a, "--json")) {
+                self.json = true;
+            } else if (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet")) {
+                self.quiet = true;
+            } else if (mem.eql(u8, a, "--skip-review")) {
+                self.skip_review = true;
+            } else if (mem.eql(u8, a, "--noconfirm")) {
+                self.noconfirm = true;
+            } else if (mem.startsWith(u8, a, "--target=")) {
+                self.skill_target = a["--target=".len..];
+            } else if (mem.eql(u8, a, "--target") and j + 1 < argv.len) {
+                j += 1;
+                self.skill_target = argv[j];
             } else {
                 try self.pkgs.append(self.allocator, a);
             }

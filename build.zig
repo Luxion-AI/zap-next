@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{ .name = "zap", .root_module = exe_mod });
 
-    const version = b.option([]const u8, "version", "Set the build version") orelse "0.4.1";
+    const version = b.option([]const u8, "version", "Set the build version") orelse "0.5.0";
     const exe_options = b.addOptions();
     exe_options.addOption([]const u8, "version", version);
     exe_mod.addOptions("build_options", exe_options);

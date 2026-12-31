@@ -178,7 +178,7 @@ pub fn extractTarGz(io: Io, dest_dir: Dir, archive_name: []const u8) ExtractErro
     try dest_dir.deleteFile(io, archive_name);
 }
 
-fn extractFromFile(io: Io, dest_dir: Dir, file: Io.File) ExtractError!void {
+pub fn extractFromFile(io: Io, dest_dir: Dir, file: Io.File) ExtractError!void {
     var file_buffer: [8192]u8 = undefined;
     var reader = file.reader(io, &file_buffer);
     var gzip_buffer: [std.compress.flate.max_window_len]u8 = undefined;
@@ -196,7 +196,7 @@ fn extractFromFile(io: Io, dest_dir: Dir, file: Io.File) ExtractError!void {
 
 // Git cannot track a file below a tracked symlink. Reject such archives before
 // extraction so an earlier link cannot redirect later writes outside staging.
-fn validateArchive(allocator: Allocator, bytes: []const u8) !void {
+pub fn validateArchive(allocator: Allocator, bytes: []const u8) !void {
     var input: Io.Reader = .fixed(bytes);
     var gzip_buffer: [std.compress.flate.max_window_len]u8 = undefined;
     var decompress = std.compress.flate.Decompress.init(&input, .gzip, &gzip_buffer);

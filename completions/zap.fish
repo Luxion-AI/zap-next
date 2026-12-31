@@ -1,4 +1,4 @@
-# Fish shell completions for zap (zap-next v0.4.0: pacman + AUR + AppImage)
+# Fish shell completions for zap (zap-next v0.5.0: pacman + AUR + AppImage + Agent Skills)
 
 function __zap_installed_pkgs
     pacman -Qq 2>/dev/null
@@ -24,6 +24,22 @@ function __zap_using_app
     test (count $cmd) -ge 2; and contains -- $cmd[2] app appimage
 end
 
+function __zap_using_skill
+    set -l cmd (commandline -opc)
+    test (count $cmd) -ge 2; and contains -- $cmd[2] skill skills
+end
+
+function __zap_skill_needs_sub
+    set -l cmd (commandline -opc)
+    test (count $cmd) -eq 2; and contains -- $cmd[2] skill skills
+end
+
+function __zap_skills
+    if test -f "$HOME/.local/share/zap/skills.json"
+        string match -rg '"id":\s*"([^"]+)"' < "$HOME/.local/share/zap/skills.json"
+    end
+end
+
 function __zap_app_needs_sub
     set -l cmd (commandline -opc)
     test (count $cmd) -eq 2; and contains -- $cmd[2] app appimage
@@ -33,6 +49,7 @@ complete -c zap -f
 
 # Friendly top-level subcommands
 complete -c zap -n __zap_needs_cmd -a "app" -d "Manage user-local AppImages"
+complete -c zap -n __zap_needs_cmd -a "skill" -d "Manage SkillSpector-verified AI agent skills"
 complete -c zap -n __zap_needs_cmd -a "browse" -d "Interactive fzf TUI browser across repos, AUR & AppImages"
 complete -c zap -n __zap_needs_cmd -a "stats" -d "Package dashboard & Top 10 largest packages"
 complete -c zap -n __zap_needs_cmd -a "doctor" -d "Check repos, mmap indexes, tmpfs, FUSE & timer health"
@@ -109,6 +126,21 @@ complete -c zap -n __zap_app_needs_sub -a "doctor" -d "Check FUSE2/FUSE3, PATH &
 
 complete -c zap -n "__zap_using_app; and __fish_seen_subcommand_from info run remove update rollback" -a "(__zap_appimages)"
 complete -c zap -n "__zap_using_app; and __fish_seen_subcommand_from install" -F
+
+# Agent skill subcommands
+complete -c zap -n __zap_skill_needs_sub -a "sync" -d "Fetch verified skills mirror index.json"
+complete -c zap -n __zap_skill_needs_sub -a "search" -d "Search verified skills mirror"
+complete -c zap -n __zap_skill_needs_sub -a "install" -d "Install skill from mirror or local folder"
+complete -c zap -n __zap_skill_needs_sub -a "list" -d "List installed agent skills"
+complete -c zap -n __zap_skill_needs_sub -a "info" -d "Inspect installed skill metadata"
+complete -c zap -n __zap_skill_needs_sub -a "scan" -d "Run static scan + optional SkillSpector"
+complete -c zap -n __zap_skill_needs_sub -a "update" -d "Update managed skills from mirror"
+complete -c zap -n __zap_skill_needs_sub -a "rollback" -d "Swap skill back to .bak version"
+complete -c zap -n __zap_skill_needs_sub -a "remove" -d "Remove skill & zap-managed symlinks"
+complete -c zap -n __zap_skill_needs_sub -a "doctor" -d "Audit skill mirror, store & SkillSpector"
+complete -c zap -n __zap_using_skill -l target -x -a "agents gemini claude all" -d "Target agent skill directories"
+complete -c zap -n __zap_using_skill -l skip-review -d "Skip SKILL.md confirmation prompt"
+complete -c zap -n "__zap_using_skill; and __fish_seen_subcommand_from info scan update rollback remove" -a "(__zap_skills)"
 
 # Package name completions for pacman/AUR ops
 complete -c zap -n "not __zap_using_app; and string match -rq -- '^-(R|Qi|Ql|Qs)' (commandline -opc)[2]" -a "(__zap_installed_pkgs)"
