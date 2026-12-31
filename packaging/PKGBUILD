@@ -1,6 +1,6 @@
 # Maintainer: Luxion-AI <acpluxion@gmail.com>
 pkgname=zap-next
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Ultra-fast all-in-one Arch Linux package manager (pacman + AUR + AppImage) written in Zig"
 arch=('x86_64' 'aarch64')
@@ -39,6 +39,7 @@ package() {
     install -Dm644 "packaging/systemd/zap-index-sync.service" "$pkgdir/usr/lib/systemd/user/zap-index-sync.service"
     install -Dm644 "packaging/systemd/zap-index-sync.timer" "$pkgdir/usr/lib/systemd/user/zap-index-sync.timer"
     install -Dm644 "packaging/desktop/zap-appimage-installer.desktop" "$pkgdir/usr/share/applications/zap-appimage-installer.desktop"
+    install -Dm644 "packaging/desktop/zap-packages.desktop" "$pkgdir/usr/share/applications/zap-packages.desktop"
     install -Dm644 "packaging/zap.conf.example" "$pkgdir/usr/share/doc/$pkgname/zap.conf.example"
     install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"

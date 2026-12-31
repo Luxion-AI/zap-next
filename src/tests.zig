@@ -12,6 +12,8 @@ test {
     _ = @import("AurIndex.zig");
     _ = @import("BuildOverlay.zig");
     _ = @import("Config.zig");
+    _ = @import("Downgrade.zig");
+    _ = @import("News.zig");
     _ = @import("Pacman.zig");
     _ = @import("Pkgbuild.zig");
     _ = @import("Request.zig");

@@ -79,6 +79,7 @@ install -Dm644 "$ROOT/completions/zap.fish" "$CFG_DIR/fish/completions/zap.fish"
 install -Dm644 "$ROOT/completions/_zap" "$DATA_DIR/zsh/site-functions/_zap"
 install -Dm644 "$ROOT/completions/zap.bash" "$DATA_DIR/bash-completion/completions/zap"
 install -Dm644 "$ROOT/packaging/desktop/zap-appimage-installer.desktop" "$DATA_DIR/applications/zap-appimage-installer.desktop"
+install -Dm644 "$ROOT/packaging/desktop/zap-packages.desktop" "$DATA_DIR/applications/zap-packages.desktop"
 sed "s|%h/.local/bin/zap|$BIN_DIR/zap|g" "$ROOT/packaging/systemd/zap-index-sync.service" > "$CFG_DIR/systemd/user/zap-index-sync.service"
 install -Dm644 "$ROOT/packaging/systemd/zap-index-sync.timer" "$CFG_DIR/systemd/user/zap-index-sync.timer"
 

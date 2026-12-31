@@ -20,15 +20,98 @@ pub const GhRelease = struct {
     asset_name: []const u8,
     download_url: []const u8,
     etag: []const u8,
+    zsync_url: ?[]const u8 = null,
+    sha256_url: ?[]const u8 = null,
 
     pub fn deinit(self: *GhRelease, allocator: Allocator) void {
         allocator.free(self.tag);
         allocator.free(self.asset_name);
         allocator.free(self.download_url);
         allocator.free(self.etag);
+        if (self.zsync_url) |u| allocator.free(u);
+        if (self.sha256_url) |u| allocator.free(u);
         self.* = undefined;
     }
 };
+
+pub const PendingUpdate = struct {
+    id: []const u8,
+    old_version: []const u8,
+    new_version: []const u8,
+
+    pub fn deinit(self: *PendingUpdate, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.old_version);
+        allocator.free(self.new_version);
+        self.* = undefined;
+    }
+};
+
+fn isHex64(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |ch| {
+        if (!std.ascii.isHex(ch)) return false;
+    }
+    return true;
+}
+
+/// Extract expected 64-hex SHA-256 digest for `asset_name` from a `.sha256` or `SHA256SUMS` file.
+pub fn extractExpectedSha256(body: []const u8, asset_name: []const u8) ?[64]u8 {
+    var lines = mem.splitScalar(u8, body, '\n');
+    var first_solo: ?[64]u8 = null;
+    while (lines.next()) |raw| {
+        const line = mem.trim(u8, raw, " \t\r");
+        if (line.len < 64) continue;
+        var it = mem.tokenizeAny(u8, line, " \t*");
+        const tok1 = it.next() orelse continue;
+        if (!isHex64(tok1)) continue;
+        var hex: [64]u8 = undefined;
+        for (tok1, 0..) |ch, idx| hex[idx] = std.ascii.toLower(ch);
+        if (it.next()) |fname| {
+            const base = if (mem.lastIndexOfScalar(u8, fname, '/')) |s| fname[s + 1 ..] else fname;
+            if (std.ascii.eqlIgnoreCase(base, asset_name)) return hex;
+        } else if (first_solo == null) {
+            first_solo = hex;
+        }
+    }
+    return first_solo;
+}
+
+fn tryZsyncDelta(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    zsync_url: []const u8,
+    existing_path: []const u8,
+    out_path: []const u8,
+    stderr: *Io.Writer,
+) bool {
+    const path_env = environ_map.get("PATH") orelse return false;
+    var has_zsync = false;
+    var it = mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |d| {
+        if (d.len == 0) continue;
+        const cand = Dir.path.join(allocator, &.{ d, "zsync" }) catch continue;
+        defer allocator.free(cand);
+        if (Dir.accessAbsolute(io, cand, .{})) |_| {
+            has_zsync = true;
+            break;
+        } else |_| {}
+    }
+    if (!has_zsync) return false;
+
+    stderr.print("{s}::{s} Attempting zsync delta update...\n", .{ color.bold_foreground_blue, color.reset }) catch {};
+    stderr.flush() catch {};
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "zsync", "-i", existing_path, "-o", out_path, zsync_url },
+        .environ_map = environ_map,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch return false;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    return res.term == .exited and res.term.exited == 0;
+}
 
 pub fn looksLikeAppImageTarget(target: []const u8) bool {
     return mem.startsWith(u8, target, "appimage:") or
@@ -173,11 +256,35 @@ pub fn fetchLatestGithubRelease(
     }
     const chosen = best orelse return error.NoAppImageAsset;
 
+    // Discover optional .zsync delta and SHA-256 checksum assets in the same release.
+    var zsync_url: ?[]const u8 = null;
+    var sha256_url: ?[]const u8 = null;
+    for (parsed.value.assets) |asset| {
+        if (zsync_url == null and std.ascii.endsWithIgnoreCase(asset.name, ".zsync")) {
+            if (std.ascii.startsWithIgnoreCase(asset.name, chosen.name) or assetArchScore(asset.name) >= 2) {
+                zsync_url = try allocator.dupe(u8, asset.browser_download_url);
+            }
+        }
+        if (sha256_url == null) {
+            const is_direct = std.ascii.endsWithIgnoreCase(asset.name, ".sha256") and
+                std.ascii.startsWithIgnoreCase(asset.name, chosen.name);
+            const is_sums = std.ascii.eqlIgnoreCase(asset.name, "SHA256SUMS") or
+                std.ascii.eqlIgnoreCase(asset.name, "SHA256SUMS.txt") or
+                std.ascii.eqlIgnoreCase(asset.name, "sha256sums.txt") or
+                std.ascii.eqlIgnoreCase(asset.name, "checksums.txt");
+            if (is_direct or is_sums) {
+                sha256_url = try allocator.dupe(u8, asset.browser_download_url);
+            }
+        }
+    }
+
     return .{
         .tag = try allocator.dupe(u8, parsed.value.tag_name),
         .asset_name = try allocator.dupe(u8, chosen.name),
         .download_url = try allocator.dupe(u8, chosen.browser_download_url),
         .etag = try allocator.dupe(u8, resp.meta.etag),
+        .zsync_url = zsync_url,
+        .sha256_url = sha256_url,
     };
 }
 
@@ -209,6 +316,7 @@ pub fn install(
 
     var source_path: []const u8 = "";
     var display_name: []u8 = undefined;
+    var expected_sha256: ?[64]u8 = null;
 
     if (mem.startsWith(u8, source, "gh:")) {
         kind = .github;
@@ -223,28 +331,54 @@ pub fn install(
             return error.ReleaseNotFound;
         defer rel.deinit(allocator);
 
+        if (rel.sha256_url) |sum_url| {
+            if (http.get(allocator, sum_url, .{ .timeout_secs = 20, .max_bytes = 256 * 1024 })) |sr_val| {
+                var sr = sr_val;
+                defer sr.deinit(allocator);
+                if (sr.meta.status >= 200 and sr.meta.status < 300) {
+                    expected_sha256 = extractExpectedSha256(sr.body, rel.asset_name);
+                }
+            } else |_| {}
+        }
+
         const dl_tmp = try uniqueTmpPath(allocator, cfg.cache_dir, "appimage-dl");
         tmp_file = dl_tmp;
-        try stderr.print("{s}::{s} Downloading {s} ({s})...\n", .{
-            color.bold_foreground_blue,
-            color.reset,
-            rel.asset_name,
-            rel.tag,
-        });
-        try stderr.flush();
-        var meta = try http.downloadFile(allocator, rel.download_url, dl_tmp, .{
-            .timeout_secs = 300,
-            .show_progress = true,
-        });
-        defer meta.deinit(allocator);
-        if (meta.status < 200 or meta.status >= 300) return error.HttpErrorStatus;
+
+        const repo_tail = repo[(mem.indexOfScalar(u8, repo, '/') orelse 0) + @as(usize, if (mem.indexOfScalar(u8, repo, '/') != null) 1 else 0) ..];
+        const maybe_id = try Registry.slugifyId(allocator, repo_tail);
+        defer allocator.free(maybe_id);
+        const existing_bin = try std.fmt.allocPrint(allocator, "{s}/{s}.AppImage", .{ cfg.appimage_dir, maybe_id });
+        defer allocator.free(existing_bin);
+        const has_existing = if (Dir.accessAbsolute(io, existing_bin, .{})) |_| true else |_| false;
+
+        var used_delta = false;
+        if (has_existing) {
+            if (rel.zsync_url) |zu| {
+                used_delta = tryZsyncDelta(allocator, io, environ_map, zu, existing_bin, dl_tmp, stderr);
+            }
+        }
+        if (!used_delta) {
+            try stderr.print("{s}::{s} Downloading {s} ({s})...\n", .{
+                color.bold_foreground_blue,
+                color.reset,
+                rel.asset_name,
+                rel.tag,
+            });
+            try stderr.flush();
+            var meta = try http.downloadFile(allocator, rel.download_url, dl_tmp, .{
+                .timeout_secs = 300,
+                .show_progress = true,
+            });
+            defer meta.deinit(allocator);
+            if (meta.status < 200 or meta.status >= 300) return error.HttpErrorStatus;
+        }
 
         source_path = dl_tmp;
         source_ref = try allocator.dupe(u8, repo);
         version = try allocator.dupe(u8, rel.tag);
         asset_name = try allocator.dupe(u8, rel.asset_name);
         etag = try allocator.dupe(u8, rel.etag);
-        display_name = try allocator.dupe(u8, repo[(mem.indexOfScalar(u8, repo, '/') orelse 0) + @as(usize, if (mem.indexOfScalar(u8, repo, '/') != null) 1 else 0) ..]);
+        display_name = try allocator.dupe(u8, repo_tail);
     } else if (mem.startsWith(u8, source, "https://") or mem.startsWith(u8, source, "http://")) {
         kind = .url;
         const dl_tmp = try uniqueTmpPath(allocator, cfg.cache_dir, "appimage-dl");
@@ -307,6 +441,50 @@ pub fn install(
 
     const final_path = try std.fmt.allocPrint(allocator, "{s}/{s}.AppImage", .{ cfg.appimage_dir, id });
     defer allocator.free(final_path);
+    const bak_path = try std.fmt.allocPrint(allocator, "{s}/{s}.AppImage.bak", .{ cfg.appimage_dir, id });
+    defer allocator.free(bak_path);
+
+    // Verify upstream SHA-256 BEFORE overwriting any existing installed binary.
+    if (expected_sha256) |exp| {
+        const dl_sha = try sha256FileHex(allocator, io, source_path);
+        defer allocator.free(dl_sha);
+        if (!mem.eql(u8, dl_sha, &exp)) {
+            try stderr.print("error: SHA-256 mismatch for {s}! expected {s}, got {s}\n", .{ id, &exp, dl_sha });
+            try stderr.flush();
+            return error.ChecksumMismatch;
+        }
+        try stderr.print("{s}::{s} Verified SHA-256 checksum for {s}\n", .{ color.bold_foreground_green, color.reset, id });
+        try stderr.flush();
+    }
+
+    // Preserve previous version as <id>.AppImage.bak for instant `zap app rollback <id>`.
+    var prev_reg = try Registry.load(allocator, io, cfg.data_dir);
+    defer prev_reg.deinit();
+    var saved_prev_ver: []const u8 = "";
+    var saved_prev_sha: []const u8 = "";
+    var saved_prev_size: u64 = 0;
+    var saved_bak_path: []const u8 = "";
+    defer {
+        if (saved_prev_ver.len > 0) allocator.free(saved_prev_ver);
+        if (saved_prev_sha.len > 0) allocator.free(saved_prev_sha);
+        if (saved_bak_path.len > 0) allocator.free(saved_bak_path);
+    }
+
+    if (prev_reg.find(id)) |old_entry| {
+        const old_exists = if (Dir.accessAbsolute(io, final_path, .{})) |_| true else |_| false;
+        if (old_exists) {
+            Dir.renameAbsolute(final_path, bak_path, io) catch {};
+            saved_prev_ver = try allocator.dupe(u8, old_entry.version);
+            saved_prev_sha = if (old_entry.sha256.len > 0) try allocator.dupe(u8, old_entry.sha256) else "";
+            saved_prev_size = old_entry.size_bytes;
+            saved_bak_path = try allocator.dupe(u8, bak_path);
+        } else if (old_entry.backup_path.len > 0) {
+            saved_prev_ver = if (old_entry.prev_version.len > 0) try allocator.dupe(u8, old_entry.prev_version) else "";
+            saved_prev_sha = if (old_entry.prev_sha256.len > 0) try allocator.dupe(u8, old_entry.prev_sha256) else "";
+            saved_prev_size = old_entry.prev_size_bytes;
+            saved_bak_path = try allocator.dupe(u8, old_entry.backup_path);
+        }
+    }
 
     // Move downloaded temp file or stream-copy local file atomically into appimage_dir.
     if (tmp_file != null) {
@@ -372,6 +550,10 @@ pub fn install(
             _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
             break :blk @intCast(ts.sec);
         },
+        .prev_version = if (saved_prev_ver.len > 0) try allocator.dupe(u8, saved_prev_ver) else "",
+        .prev_sha256 = if (saved_prev_sha.len > 0) try allocator.dupe(u8, saved_prev_sha) else "",
+        .prev_size_bytes = saved_prev_size,
+        .backup_path = if (saved_bak_path.len > 0) try allocator.dupe(u8, saved_bak_path) else "",
     });
     try reg.save(io, cfg.data_dir);
 
@@ -490,6 +672,7 @@ pub fn info(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, st
         \\Desktop         : {s}
         \\Update Info     : {s}
         \\SHA-256         : {s}
+        \\Previous Backup : {s}
         \\
     , .{
         e.id,
@@ -502,7 +685,90 @@ pub fn info(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, st
         e.desktop_path,
         if (e.update_info.len > 0) e.update_info else "(none)",
         e.sha256,
+        if (e.backup_path.len > 0) e.prev_version else "(none)",
     });
+}
+
+pub fn rollback(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, stderr: *Io.Writer) !void {
+    var reg = try Registry.load(allocator, io, cfg.data_dir);
+    defer reg.deinit();
+    const idx = reg.findIndex(id) orelse return error.AppImageNotFound;
+    var e = &reg.entries.items[idx];
+    if (e.backup_path.len == 0) return error.NoBackupAvailable;
+    if (Dir.accessAbsolute(io, e.backup_path, .{})) |_| {} else |_| return error.NoBackupAvailable;
+
+    const swap_tmp = try uniqueTmpPath(allocator, cfg.appimage_dir, id);
+    defer allocator.free(swap_tmp);
+    try Dir.renameAbsolute(e.file_path, swap_tmp, io);
+    Dir.renameAbsolute(e.backup_path, e.file_path, io) catch |err| {
+        Dir.renameAbsolute(swap_tmp, e.file_path, io) catch {};
+        return err;
+    };
+    try Dir.renameAbsolute(swap_tmp, e.backup_path, io);
+
+    const old_ver = e.version;
+    e.version = e.prev_version;
+    e.prev_version = old_ver;
+
+    const old_sha = e.sha256;
+    e.sha256 = e.prev_sha256;
+    e.prev_sha256 = old_sha;
+
+    const old_sz = e.size_bytes;
+    e.size_bytes = e.prev_size_bytes;
+    e.prev_size_bytes = old_sz;
+
+    try reg.save(io, cfg.data_dir);
+    try stderr.print("{s}::{s} Rolled back AppImage {s}: {s} -> {s}\n", .{
+        color.bold_foreground_green, color.reset, id, e.prev_version, e.version,
+    });
+    try stderr.flush();
+}
+
+pub fn checkPendingUpdates(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cfg: *const Config,
+) ![]PendingUpdate {
+    var reg = try Registry.load(allocator, io, cfg.data_dir);
+    defer reg.deinit();
+    var out: std.ArrayList(PendingUpdate) = .empty;
+    errdefer {
+        for (out.items) |*p| p.deinit(allocator);
+        out.deinit(allocator);
+    }
+    for (reg.entries.items) |*e| {
+        var gh_repo: ?[]u8 = null;
+        defer if (gh_repo) |g| allocator.free(g);
+        if (e.source == .github or e.source == .hub) {
+            gh_repo = try allocator.dupe(u8, e.source_ref);
+        } else if (e.update_info.len > 0) {
+            if (Elf.parseUpdInfoString(e.update_info)) |ui| {
+                if (ui == .gh_releases_zsync) {
+                    gh_repo = try std.fmt.allocPrint(allocator, "{s}/{s}", .{
+                        ui.gh_releases_zsync.owner,
+                        ui.gh_releases_zsync.repo,
+                    });
+                }
+            }
+        }
+        if (gh_repo) |repo| {
+            const rel_opt = fetchLatestGithubRelease(allocator, environ_map, repo, if (e.etag.len > 0) e.etag else null) catch continue;
+            if (rel_opt) |rel_val| {
+                var rel = rel_val;
+                defer rel.deinit(allocator);
+                if (!mem.eql(u8, rel.tag, e.version)) {
+                    try out.append(allocator, .{
+                        .id = try allocator.dupe(u8, e.id),
+                        .old_version = try allocator.dupe(u8, e.version),
+                        .new_version = try allocator.dupe(u8, rel.tag),
+                    });
+                }
+            }
+        }
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn remove(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, stderr: *Io.Writer) !void {
@@ -511,6 +777,7 @@ pub fn remove(allocator: Allocator, io: Io, cfg: *const Config, id: []const u8, 
     var removed = reg.remove(id) orelse return error.AppImageNotFound;
     defer removed.deinit(allocator);
     Desktop.removeFiles(io, removed.file_path, removed.symlink_path, removed.desktop_path, removed.icon_path);
+    if (removed.backup_path.len > 0) Dir.deleteFileAbsolute(io, removed.backup_path) catch {};
     try reg.save(io, cfg.data_dir);
     try stderr.print("{s}::{s} Removed AppImage {s}\n", .{ color.bold_foreground_green, color.reset, id });
     try stderr.flush();
@@ -692,4 +959,14 @@ test "copyFileStreaming copies multi-chunk file accurately" {
     const got = try Dir.cwd().readFileAlloc(testing.io, dst, testing.allocator, .limited(200 * 1024));
     defer testing.allocator.free(got);
     try testing.expectEqualSlices(u8, payload, got);
+}
+
+test "extractExpectedSha256 parses standalone and SHA256SUMS formats" {
+    const testing = std.testing;
+    const h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const h2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const sums = h1 ++ "  Other-1.0.AppImage\n" ++ h2 ++ " *MyApp-1.0-x86_64.AppImage\n";
+    try testing.expectEqualStrings(h2, &(extractExpectedSha256(sums, "MyApp-1.0-x86_64.AppImage").?));
+    try testing.expectEqualStrings(h1, &(extractExpectedSha256(h1 ++ "\n", "Any.AppImage").?));
+    try testing.expect(extractExpectedSha256("not a valid checksum", "Any.AppImage") == null);
 }

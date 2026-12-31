@@ -13,6 +13,8 @@ const AlpmCache = @import("AlpmCache.zig");
 const AurIndex = @import("AurIndex.zig");
 const BuildOverlay = @import("BuildOverlay.zig");
 const AppImage = @import("AppImage.zig");
+const News = @import("News.zig");
+const Downgrade = @import("Downgrade.zig");
 const Pacman = @import("Pacman.zig");
 const Snapshot = @import("Pacman/Snapshot.zig");
 const Request = @import("Request.zig");
@@ -289,6 +291,30 @@ pub fn main(init: std.process.Init) !u8 {
                 };
             }
         },
+        .news => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            News.runNews(allocator, io, &cfg, args.show_all, args.mark_read, args.refresh_index, args.json, pal, stdout) catch |err| {
+                try printCaughtError(stderr, err);
+                exit_code = 1;
+            };
+        },
+        .downgrade => {
+            var cfg = Config.init(allocator, io, init.environ_map) catch |err| {
+                try stderr.print("Found error {any}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer cfg.deinit(allocator);
+            exit_code = Downgrade.runDowngrade(allocator, io, init.environ_map, &cfg, args.pkgs.items[0], args.json, args.noconfirm, pal, stdout, stderr) catch |err| blk: {
+                try printCaughtError(stderr, err);
+                break :blk 1;
+            };
+        },
         .pacman_passthrough => {
             const sudo_prog = blk: {
                 if (Config.init(allocator, io, init.environ_map)) |cfg_val| {
@@ -454,6 +480,9 @@ pub fn main(init: std.process.Init) !u8 {
             if (args.dry_run) {
                 try runUpgradePreview(allocator, io, init.environ_map, &cfg, &args, pal, stdout, stderr);
             } else {
+                if (!args.quiet and c.geteuid() != 0) {
+                    News.printUnreadBanner(allocator, io, &cfg, pal, stderr);
+                }
                 const pac_rc = runPacmanUpgrade(allocator, io, init.environ_map, &cfg, &args) catch 1;
                 if (pac_rc != 0) {
                     exit_code = pac_rc;
@@ -1116,6 +1145,7 @@ fn runUpgradePreview(
 
     var repo_n: usize = 0;
     var aur_n: usize = 0;
+    var app_n: usize = 0;
     var core_n: usize = 0;
 
     var alpm_groups: ?Alpm = if (cfg.ignore_group.items.len > 0)
@@ -1185,15 +1215,31 @@ fn runUpgradePreview(
         }
     }
 
-    var l1_buf: [96]u8 = undefined;
+    if (cfg.appimage_upgrade or args.filter_appimage) {
+        if (AppImage.checkPendingUpdates(allocator, io, environ_map, cfg)) |app_ups| {
+            defer {
+                for (app_ups) |*u| u.deinit(allocator);
+                allocator.free(app_ups);
+            }
+            for (app_ups) |u| {
+                if (app_n == 0) try ui.section(stdout, pal, "AppImage Updates");
+                app_n += 1;
+                try stdout.print("  {s}{s:<30}{s} {s} -> {s}{s}{s} {s}[APP]{s}\n", .{
+                    pal.bold, u.id, pal.reset, u.old_version, pal.green, u.new_version, pal.reset, pal.magenta, pal.reset,
+                });
+            }
+        } else |_| {}
+    }
+
+    var l1_buf: [112]u8 = undefined;
     var l2_buf: [96]u8 = undefined;
-    const l1 = std.fmt.bufPrint(&l1_buf, "Pending: {d} repo · {d} AUR ({d} total)", .{ repo_n, aur_n, repo_n + aur_n }) catch "";
+    const l1 = std.fmt.bufPrint(&l1_buf, "Pending: {d} repo · {d} AUR · {d} AppImage ({d} total)", .{ repo_n, aur_n, app_n, repo_n + aur_n + app_n }) catch "";
     const l2 = if (core_n > 0)
         std.fmt.bufPrint(&l2_buf, "Notice : {d} [CORE] package(s) — reboot advised after upgrade", .{core_n}) catch ""
     else
         "Status : No core reboot-sensitive packages pending";
     try stdout.writeByte('\n');
-    try ui.boxFooter(stdout, pal, core_n == 0, if (repo_n + aur_n == 0) "System Up to Date" else "Preview Complete", &.{ l1, l2 });
+    try ui.boxFooter(stdout, pal, core_n == 0, if (repo_n + aur_n + app_n == 0) "System Up to Date" else "Preview Complete", &.{ l1, l2 });
 }
 
 fn runListUpdates(
@@ -1613,7 +1659,7 @@ fn runApp(
 ) !void {
     switch (args.app_action) {
         .help => try stdout.writeAll(
-            \\usage: zap app <search|install|list|info|run|update|remove|sync|doctor> [args...]
+            \\usage: zap app <search|install|list|info|run|update|rollback|remove|sync|doctor> [args...]
             \\
         ),
         .sync => {
@@ -1656,6 +1702,10 @@ fn runApp(
             if (args.pkgs.items.len == 0) return error.MissingAppImageId;
             const rc = try AppImage.run(allocator, io, environ_map, cfg, args.pkgs.items[0], args.pkgs.items[1..]);
             if (rc != 0) return error.NonzeroStatus;
+        },
+        .rollback => {
+            if (args.pkgs.items.len == 0) return error.MissingAppImageId;
+            try AppImage.rollback(allocator, io, cfg, args.pkgs.items[0], stderr);
         },
         .update => {
             const target: ?[]const u8 = if (args.pkgs.items.len > 0) args.pkgs.items[0] else null;
@@ -1768,6 +1818,12 @@ fn printCaughtError(stderr: *Io.Writer, err: anyerror) !void {
         error.ZeroResultsFromAurQuery => try stderr.writeAll("No AUR packages found\n"),
         error.SnapshotVersionMismatch => try stderr.writeAll(
             "AUR metadata and source snapshot versions disagree; retry later.\n",
+        ),
+        error.ChecksumMismatch => try stderr.writeAll(
+            "AppImage SHA-256 verification failed; existing installation was left untouched.\n",
+        ),
+        error.NoBackupAvailable => try stderr.writeAll(
+            "No previous AppImage backup available to roll back.\n",
         ),
         error.RateLimited => try stderr.writeAll(
             "GitHub API rate limit reached (HTTP 403/429). Export GITHUB_TOKEN to raise limits.\n",

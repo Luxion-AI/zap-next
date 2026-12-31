@@ -33,6 +33,8 @@ dry_run: bool = false,
 raw_output: bool = false,
 print_pkgbuild: bool = false,
 clean_all: bool = false, // -Scc vs -Sc
+mark_read: bool = false, // zap news --mark-read
+show_all: bool = false, // zap news --all
 sort_mode: AurIndex.SortMode = .relevance,
 limit: usize = 50,
 has_custom_db: bool = false,
@@ -53,6 +55,8 @@ pub const Action = enum {
     foreign_status, // zap -Qma / -Qmv
     get_pkgbuild, // zap -G / -Gp <pkg...>
     open_pkg, // zap open / -Gw <pkg>
+    news, // zap news [--all] [--mark-read] [--json]
+    downgrade, // zap downgrade <pkg> [--json]
     stats, // zap stats / -Ps
     doctor, // zap doctor
     show_config, // zap config
@@ -76,6 +80,7 @@ pub const AppAction = enum {
     info,
     run,
     update,
+    rollback,
     remove,
     sync,
     doctor,
@@ -138,6 +143,8 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
             self.app_action = .run;
         } else if (mem.eql(u8, sub, "update") or mem.eql(u8, sub, "upgrade") or mem.eql(u8, sub, "up")) {
             self.app_action = .update;
+        } else if (mem.eql(u8, sub, "rollback") or mem.eql(u8, sub, "undo") or mem.eql(u8, sub, "revert")) {
+            self.app_action = .rollback;
         } else if (mem.eql(u8, sub, "remove") or mem.eql(u8, sub, "rm") or mem.eql(u8, sub, "uninstall")) {
             self.app_action = .remove;
         } else if (mem.eql(u8, sub, "sync")) {
@@ -193,6 +200,36 @@ pub fn parseSlice(self: *Args, argv: []const []const u8) Error!void {
     if (mem.eql(u8, first, "open")) {
         self.action = if (argv.len >= 2) .open_pkg else .print_help;
         for (argv[1..]) |a| try self.pkgs.append(self.allocator, a);
+        return;
+    }
+    if (mem.eql(u8, first, "news")) {
+        self.action = .news;
+        for (argv[1..]) |a| {
+            if (mem.eql(u8, a, "--all") or mem.eql(u8, a, "-a")) {
+                self.show_all = true;
+            } else if (mem.eql(u8, a, "--mark-read") or mem.eql(u8, a, "--read")) {
+                self.mark_read = true;
+            } else if (mem.eql(u8, a, "--refresh") or mem.eql(u8, a, "--refresh-index")) {
+                self.refresh_index = true;
+            } else if (mem.eql(u8, a, "--json")) {
+                self.json = true;
+            } else if (mem.eql(u8, a, "-q") or mem.eql(u8, a, "--quiet")) {
+                self.quiet = true;
+            }
+        }
+        return;
+    }
+    if (mem.eql(u8, first, "downgrade") or mem.eql(u8, first, "rollback")) {
+        self.action = if (argv.len >= 2) .downgrade else .print_help;
+        for (argv[1..]) |a| {
+            if (mem.eql(u8, a, "--json")) {
+                self.json = true;
+            } else if (mem.eql(u8, a, "--noconfirm")) {
+                self.noconfirm = true;
+            } else if (!mem.startsWith(u8, a, "-")) {
+                try self.pkgs.append(self.allocator, a);
+            }
+        }
         return;
     }
 

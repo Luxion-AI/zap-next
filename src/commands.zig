@@ -35,6 +35,8 @@ pub fn printHelp(w: *Io.Writer, pal: ui.Palette, version: []const u8) !void {
     try w.print("  {s}zap -Qma / -Qmv{s}                 Audit foreign pkgs (AUR vs local-only)\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap -Bi [dir]{s}                   Build & install local PKGBUILD directory\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap -G / -Gp / -Gw <pkg>{s}        Snapshot / bat PKGBUILD / open AUR URL\n", .{ pal.mint, pal.reset });
+    try w.print("  {s}zap downgrade <pkg>{s}             Rollback pkg from local pacman/zap cache\n", .{ pal.mint, pal.reset });
+    try w.print("  {s}zap news [--all|--mark-read]{s}    Arch Linux news & intervention alerts\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap -Yc / -Sc / -Scc{s}            Remove orphans / clean package & zap caches\n", .{ pal.mint, pal.reset });
     try w.print("  {s}zap -R / -Q / -F / -U ...{s}       Transparent pacman passthrough\n", .{ pal.mint, pal.reset });
 
@@ -43,7 +45,7 @@ pub fn printHelp(w: *Io.Writer, pal: ui.Palette, version: []const u8) !void {
     try w.print("  {s}zap app install <src>{s}           File, URL, gh:owner/repo, or Hub name\n", .{ pal.magenta, pal.reset });
     try w.print("  {s}zap app list / info <id>{s}        Aligned table (--json, -q) or details\n", .{ pal.magenta, pal.reset });
     try w.print("  {s}zap app run <id> [args...]{s}      Launch managed AppImage directly\n", .{ pal.magenta, pal.reset });
-    try w.print("  {s}zap app update / remove [id]{s}    Update or cleanly uninstall AppImages\n", .{ pal.magenta, pal.reset });
+    try w.print("  {s}zap app update / rollback / rm{s}  Update, undo last update, or uninstall\n", .{ pal.magenta, pal.reset });
 
     try ui.section(w, pal, "System & Diagnostics");
     try w.print("  {s}zap stats (-Ps){s}                 Package dashboard & Top 10 largest pkgs\n", .{ pal.cyan, pal.reset });

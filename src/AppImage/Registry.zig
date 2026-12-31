@@ -32,6 +32,10 @@ pub const Entry = struct {
     icon_path: []const u8 = "",
     size_bytes: u64 = 0,
     installed_at: i64 = 0,
+    prev_version: []const u8 = "",
+    prev_sha256: []const u8 = "",
+    prev_size_bytes: u64 = 0,
+    backup_path: []const u8 = "",
 
     pub fn deinit(self: *Entry, allocator: Allocator) void {
         allocator.free(self.id);
@@ -47,6 +51,9 @@ pub const Entry = struct {
         if (self.symlink_path.len > 0) allocator.free(self.symlink_path);
         if (self.desktop_path.len > 0) allocator.free(self.desktop_path);
         if (self.icon_path.len > 0) allocator.free(self.icon_path);
+        if (self.prev_version.len > 0) allocator.free(self.prev_version);
+        if (self.prev_sha256.len > 0) allocator.free(self.prev_sha256);
+        if (self.backup_path.len > 0) allocator.free(self.backup_path);
         self.* = undefined;
     }
 };
@@ -163,6 +170,10 @@ pub fn load(allocator: Allocator, io: Io, data_dir: []const u8) !Registry {
         icon_path: []const u8 = "",
         size_bytes: u64 = 0,
         installed_at: i64 = 0,
+        prev_version: []const u8 = "",
+        prev_sha256: []const u8 = "",
+        prev_size_bytes: u64 = 0,
+        backup_path: []const u8 = "",
     };
 
     const parsed = try std.json.parseFromSlice([]JsonEntry, allocator, bytes, .{
@@ -189,6 +200,10 @@ pub fn load(allocator: Allocator, io: Io, data_dir: []const u8) !Registry {
             .icon_path = try dupeOpt(allocator, je.icon_path),
             .size_bytes = je.size_bytes,
             .installed_at = je.installed_at,
+            .prev_version = try dupeOpt(allocator, je.prev_version),
+            .prev_sha256 = try dupeOpt(allocator, je.prev_sha256),
+            .prev_size_bytes = je.prev_size_bytes,
+            .backup_path = try dupeOpt(allocator, je.backup_path),
         });
     }
     return reg;

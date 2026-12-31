@@ -92,10 +92,17 @@ test -L "$HOME/.local/bin/demoapp"
 test -f "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
 grep -q "X-Zap-Managed=true" "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
 "$HOME/.local/bin/demoapp" | grep -q "DEMO_RUNNING"
+# Re-install creates a .bak rollback point; rollback swaps cleanly back
+"$ZAP" app install "$TMP/DemoApp.AppImage" 2>/dev/null
+"$ZAP" app rollback demoapp 2>&1 | grep -q "Rolled back AppImage demoapp"
 "$ZAP" app remove demoapp 2>/dev/null
 test ! -e "$HOME/.local/bin/demoapp"
 test ! -e "$XDG_DATA_HOME/applications/zap-demoapp.desktop"
+test ! -e "$XDG_DATA_HOME/zap/appimages/demoapp.AppImage.bak"
 "$ZAP" app list | grep -q "No zap-managed AppImages installed."
+
+# 8b. Downgrade JSON mode handles missing package cleanly
+"$ZAP" downgrade nonexistent-zap-test-pkg --json | grep -q '^\[\]$'
 
 # 9. Path traversal rejection on -G
 if "$ZAP" -G "../etc/passwd" 2>/dev/null; then
