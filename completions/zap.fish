@@ -138,10 +138,13 @@ complete -c zap -n __zap_skill_needs_sub -a "scan" -d "Run static scan + optiona
 complete -c zap -n __zap_skill_needs_sub -a "update" -d "Update managed skills from mirror"
 complete -c zap -n __zap_skill_needs_sub -a "rollback" -d "Swap skill back to .bak version"
 complete -c zap -n __zap_skill_needs_sub -a "remove" -d "Remove skill & zap-managed symlinks"
+complete -c zap -n __zap_skill_needs_sub -a "targets" -d "Show auto-detected & supported agent harnesses"
+complete -c zap -n __zap_skill_needs_sub -a "link" -d "Link installed skills to detected or requested harnesses"
+complete -c zap -n __zap_skill_needs_sub -a "unlink" -d "Remove zap-managed symlinks for a target harness"
 complete -c zap -n __zap_skill_needs_sub -a "doctor" -d "Audit skill mirror, store & SkillSpector"
-complete -c zap -n __zap_using_skill -l target -x -a "agents gemini opencode claude all" -d "Target agent skill directories"
+complete -c zap -n __zap_using_skill -l target -x -a "auto all agents antigravity gemini opencode claude codex cursor windsurf cline roo copilot goose amp factory kiro trae qwen continue" -d "Target agent skill directories"
 complete -c zap -n __zap_using_skill -l skip-review -d "Skip SKILL.md confirmation prompt"
-complete -c zap -n "__zap_using_skill; and __fish_seen_subcommand_from info scan update rollback remove" -a "(__zap_skills)"
+complete -c zap -n "__zap_using_skill; and __fish_seen_subcommand_from info scan update rollback remove link unlink" -a "(__zap_skills)"
 
 # Package name completions for pacman/AUR ops
 complete -c zap -n "not __zap_using_app; and string match -rq -- '^-(R|Qi|Ql|Qs)' (commandline -opc)[2]" -a "(__zap_installed_pkgs)"

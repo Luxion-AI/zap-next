@@ -24,10 +24,10 @@ _zap_completions() {
 
     if [[ "$first" == "skill" || "$first" == "skills" ]]; then
         if [[ $COMP_CWORD -eq 2 ]]; then
-            COMPREPLY=( $(compgen -W "sync search install list info scan update rollback remove doctor" -- "$cur") )
+            COMPREPLY=( $(compgen -W "sync search install list info scan update rollback remove targets link unlink doctor" -- "$cur") )
             return 0
         fi
-        COMPREPLY=( $(compgen -W "--target= --skip-review --noconfirm --json --quiet" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--target=auto --target=all --target=agents --target=antigravity --target=gemini --target=opencode --target=claude --target=codex --target=cursor --target=windsurf --target=cline --target=roo --target=copilot --target=goose --target=amp --target=factory --target=kiro --target=trae --target=qwen --target=continue --skip-review --noconfirm --json --quiet" -- "$cur") )
         return 0
     fi
 

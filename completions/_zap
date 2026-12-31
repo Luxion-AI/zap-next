@@ -105,11 +105,22 @@ _zap() {
                 'update:Update managed skills from mirror'
                 'rollback:Swap skill back to .bak version'
                 'remove:Remove skill & zap-managed symlinks'
+                'targets:Show auto-detected & supported agent harnesses'
+                'link:Link installed skills to detected or requested harnesses'
+                'unlink:Remove zap-managed symlinks for a target harness'
                 'doctor:Audit skill mirror, store & SkillSpector'
             )
             _describe 'skill subcommand' skill_subs
         else
-            _files
+            local -a skill_flags
+            skill_flags=(
+                '--target=[Target harness(es)]:target:(auto all agents antigravity gemini opencode claude codex cursor windsurf cline roo copilot goose amp factory kiro trae qwen continue)'
+                '--skip-review[Skip SKILL.md confirmation prompt]'
+                '--noconfirm[Skip confirmation prompt]'
+                '--json[Emit machine-readable JSON]'
+                '(-q --quiet)'{-q,--quiet}'[Print bare IDs]'
+            )
+            _arguments $skill_flags '*:skill:_files'
         fi
         return
     fi
