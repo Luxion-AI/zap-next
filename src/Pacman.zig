@@ -23,6 +23,7 @@ const color = @import("color.zig");
 const review_text = @import("review_text.zig");
 const ui = @import("ui.zig");
 const Request = @import("Request.zig");
+const VcsCache = @import("VcsCache.zig");
 const Pkgbuild = @import("Pkgbuild.zig");
 const Snapshot = @import("Pacman/Snapshot.zig");
 const extractTarGz = Snapshot.extractTarGz;
@@ -64,6 +65,7 @@ needed: bool = false,
 is_auto_upgrade: bool = false,
 ignore_pkgs: ?[]const []const u8 = null,
 sudo_program: []const u8 = "sudo",
+vcs_cache_path: ?[]const u8 = null,
 // Persisted HTTP client (see getRequest).
 request: ?Request = null,
 
@@ -124,6 +126,7 @@ const Package = struct {
     requested: bool = false,
     aur_version: ?[]const u8 = null,
     requires_update: bool = false,
+    vcs_changed: bool = false,
 };
 
 // Larger diffs use a linear-memory full-file display.
@@ -558,9 +561,11 @@ fn fetchRemoteAurVersions(self: *Pacman) InstallError!void {
 /// Mark packages that need install/update and print the list.
 fn compareVersions(self: *Pacman) InstallError!void {
     var any_updates = false;
+    var vcs_unchanged_count: usize = 0;
     var pkgs_iter = self.pkgs.iterator();
     while (pkgs_iter.next()) |pkg| {
         pkg.value_ptr.requires_update = false;
+        pkg.value_ptr.vcs_changed = false;
         const local_version = pkg.value_ptr.installed_version;
 
         if (pkg.value_ptr.*.aur_version == null) {
@@ -618,11 +623,31 @@ fn compareVersions(self: *Pacman) InstallError!void {
             self.check_devel,
             self.needed,
         )) {
+            if (!pkg.value_ptr.requested and !remote_newer and local_version != null and self.check_devel and isGitPkg(pkg.key_ptr.*)) {
+                if (self.vcs_cache_path) |vpath| {
+                    const base_name = pkg.value_ptr.base_name orelse pkg.key_ptr.*;
+                    switch (VcsCache.checkStatus(self.allocator, self.io, self.environ_map, vpath, base_name)) {
+                        .unchanged => {
+                            vcs_unchanged_count += 1;
+                            continue;
+                        },
+                        .changed => pkg.value_ptr.vcs_changed = true,
+                        .unknown => {},
+                    }
+                }
+            }
             pkg.value_ptr.*.requires_update = true;
             any_updates = true;
         }
     }
 
+    if (vcs_unchanged_count > 0) {
+        try self.print("{s}::{s} VCS cache: {d} -git package(s) up-to-date (skipped)\n", .{
+            color.bold_foreground_blue,
+            color.reset,
+            vcs_unchanged_count,
+        });
+    }
     if (!any_updates) return;
     pkgs_iter = self.pkgs.iterator();
     try self.print("{s}::{s} Packages to be installed or updated:\n", .{
@@ -631,15 +656,35 @@ fn compareVersions(self: *Pacman) InstallError!void {
     });
     while (pkgs_iter.next()) |pkg| {
         if (!pkg.value_ptr.requires_update) continue;
-        try self.print(" {s} ({s}{s}{s} -> {s}{s}{s})\n", .{
-            pkg.key_ptr.*,
-            color.foreground_red,
-            pkg.value_ptr.installed_version orelse "not installed",
-            color.reset,
-            color.foreground_green,
-            pkg.value_ptr.aur_version.?,
-            color.reset,
-        });
+        if (pkg.value_ptr.vcs_changed) {
+            try self.print(" {s} ({s}{s}{s} -> {s}new git commit{s})\n", .{
+                pkg.key_ptr.*,
+                color.foreground_red,
+                pkg.value_ptr.installed_version orelse "not installed",
+                color.reset,
+                color.foreground_green,
+                color.reset,
+            });
+        } else if (pkg.value_ptr.installed_version != null and !pkg.value_ptr.requested and isGitPkg(pkg.key_ptr.*) and !(try Alpm.isNewerThan(self.allocator, pkg.value_ptr.aur_version.?, pkg.value_ptr.installed_version.?))) {
+            try self.print(" {s} ({s}{s}{s} -> {s}check git HEAD{s})\n", .{
+                pkg.key_ptr.*,
+                color.foreground_red,
+                pkg.value_ptr.installed_version.?,
+                color.reset,
+                color.foreground_yellow,
+                color.reset,
+            });
+        } else {
+            try self.print(" {s} ({s}{s}{s} -> {s}{s}{s})\n", .{
+                pkg.key_ptr.*,
+                color.foreground_red,
+                pkg.value_ptr.installed_version orelse "not installed",
+                color.reset,
+                color.foreground_green,
+                pkg.value_ptr.aur_version.?,
+                color.reset,
+            });
+        }
     }
 }
 
@@ -1693,7 +1738,19 @@ fn installUsing(self: *Pacman, item: *PendingPackage, runner: anytype) !void {
             defer self.allocator.free(srcinfo);
             try self.skipCurrentGitOutputs(item, srcinfo);
         }
-        if (item.outputs.count() == 0) return;
+        if (item.outputs.count() == 0) {
+            if (self.vcs_cache_path) |vpath| {
+                const sp = Dir.path.join(self.allocator, &.{ full_pkg_dir, ".SRCINFO" }) catch null;
+                defer if (sp) |p| self.allocator.free(p);
+                if (sp) |p| {
+                    if (Dir.cwd().readFileAlloc(self.io, p, self.allocator, .limited(256 * 1024))) |si| {
+                        defer self.allocator.free(si);
+                        VcsCache.recordFromSrcinfo(self.allocator, self.io, self.environ_map, vpath, item.base(), si);
+                    } else |_| {}
+                }
+            }
+            return;
+        }
     }
     // Reuse the prepared sources so a git build uses the revision just checked.
     // Force output replacement because retained trees can contain earlier archives.
@@ -1709,6 +1766,18 @@ fn installUsing(self: *Pacman, item: *PendingPackage, runner: anytype) !void {
     try self.selectBuiltArtifacts(item, full_pkg_dir, listing);
     try self.installArtifacts(item, runner);
     try self.recordInstalledSnapshot(item);
+    if (is_git) {
+        if (self.vcs_cache_path) |vpath| {
+            const sp = Dir.path.join(self.allocator, &.{ full_pkg_dir, ".SRCINFO" }) catch null;
+            defer if (sp) |p| self.allocator.free(p);
+            if (sp) |p| {
+                if (Dir.cwd().readFileAlloc(self.io, p, self.allocator, .limited(256 * 1024))) |si| {
+                    defer self.allocator.free(si);
+                    VcsCache.recordFromSrcinfo(self.allocator, self.io, self.environ_map, vpath, item.base(), si);
+                } else |_| {}
+            }
+        }
+    }
 }
 
 fn skipCurrentGitOutputs(self: *Pacman, item: *PendingPackage, srcinfo: []const u8) !void {

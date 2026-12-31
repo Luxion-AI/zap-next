@@ -1842,6 +1842,9 @@ fn runAurInstallOrUpdate(
     pacman.needed = args.needed;
     pacman.ignore_pkgs = cfg.ignore_pkg.items;
     pacman.sudo_program = cfg.sudoProgram();
+    const vcs_path = Dir.path.join(allocator, &.{ cfg.data_dir, "vcs.json" }) catch null;
+    defer if (vcs_path) |vp| allocator.free(vp);
+    pacman.vcs_cache_path = vcs_path;
 
     pacman.tmpfs_cfg = cfg;
     var overlay = BuildOverlay.writeOverlayOpt(allocator, io, cfg, null) catch null;

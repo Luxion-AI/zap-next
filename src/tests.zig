@@ -23,6 +23,7 @@ test {
     _ = @import("Request.zig");
     _ = @import("Skill.zig");
     _ = @import("SudoLoop.zig");
+    _ = @import("VcsCache.zig");
     _ = @import("aur.zig");
     _ = @import("color.zig");
     _ = @import("http.zig");
